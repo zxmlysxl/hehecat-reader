@@ -116,7 +116,6 @@ pub(crate) async fn init_schema(pool: &SqlitePool) -> Result<bool> {
             cover TEXT,
             show INTEGER DEFAULT 1,
             order_num INTEGER DEFAULT 0,
-            password TEXT,
             user_namespace TEXT DEFAULT ''
         );
         "#,
@@ -224,16 +223,6 @@ pub(crate) async fn init_schema(pool: &SqlitePool) -> Result<bool> {
             user_agent TEXT NOT NULL DEFAULT '',
             login_header TEXT NOT NULL DEFAULT '',
             updated_at INTEGER DEFAULT 0,
-            PRIMARY KEY (user_namespace, source_url)
-        );
-        "#,
-        // ---------------- 失效书源持久化 ----------------
-        r#"
-        CREATE TABLE IF NOT EXISTS invalid_sources (
-            user_namespace TEXT NOT NULL,
-            source_url TEXT NOT NULL,
-            error_msg TEXT NOT NULL DEFAULT '',
-            marked_at INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (user_namespace, source_url)
         );
         "#,
@@ -353,11 +342,6 @@ pub(crate) async fn init_schema(pool: &SqlitePool) -> Result<bool> {
 
     for stmt in STATEMENTS {
         sqlx::query(stmt).execute(pool).await?;
-    }
-    // 存量库兼容：旧 book_groups 表无 password 列时，一次性补齐（分组密码功能）。
-    // 列已存在时 ALTER 报错，静默忽略即可。
-    if let Err(e) = sqlx::query("ALTER TABLE book_groups ADD COLUMN password TEXT").execute(pool).await {
-        tracing::debug!("book_groups ADD COLUMN password（可能已存在）: {e}");
     }
     Ok(init_book_chapters_fts(pool).await)
 }
