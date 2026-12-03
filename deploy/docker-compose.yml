@@ -1,15 +1,17 @@
-# reader 生产 compose: 镜像来自 GHCR (GitHub Actions 构建推送)
+# reader 生产 compose: 镜像来自 Docker Hub (zuoxm 自构建, 含前端定制)
 # 快速起: cd deploy && docker compose up -d   (无需 .env, 默认单用户)
 # 多用户: 复制 .env.example 为 .env, 设 READER_APP_SECURE=true 与邀请码
 #
 # 所有可配置项都走 .env（见同目录 .env.example），此处只保留:
 #   - 容器内固定值（端口 8080、工作目录、静态资源根）
 #   - .env 变量的读取与默认值
+# 注: 默认镜像已改为 zuoxm/hehecat-reader（Docker Hub 自构建）；
+#     如想用上游官方镜像, 在 .env 设 READER_IMAGE=ghcr.io/hehecat/reader:latest
 name: ${COMPOSE_PROJECT_NAME:-reader}
 
 services:
   reader:
-    image: ${READER_IMAGE:-ghcr.io/hehecat/reader:latest}
+    image: ${READER_IMAGE:-zuoxm/hehecat-reader:latest}
     container_name: ${READER_CONTAINER_NAME:-reader}
     ports:
       # 容器内固定 8080; 宿主端口由 .env 的 READER_PORT 决定
