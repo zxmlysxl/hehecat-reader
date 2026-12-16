@@ -228,30 +228,6 @@ impl Storage {
         Ok((*entry.list).clone())
     }
 
-    /// 书源列表分页版：返回 (当前页书源, 总数)。
-    /// 从内存缓存切片，仅克隆本页 item（O(page)），适合大书源库降低响应体积。
-    /// limit <= 0 视为不限（返回全部）。
-    pub async fn get_book_sources_paged(
-        &self,
-        ns: &str,
-        limit: i64,
-        offset: i64,
-    ) -> Result<(Vec<crate::model::BookSource>, usize)> {
-        let entry = self.load_book_sources_entry(ns).await?;
-        let list = &*entry.list;
-        let total = list.len();
-        let offset = offset.max(0) as usize;
-        let end = if limit <= 0 {
-            total
-        } else {
-            offset.saturating_add(limit as usize).min(total)
-        };
-        let start = offset.min(end);
-        let page: Vec<crate::model::BookSource> =
-            list.get(start..end).unwrap_or_default().to_vec();
-        Ok((page, total))
-    }
-
     /// 书源使用统计自增
     pub async fn bump_book_source_use(&self, ns: &str, url: &str) -> Result<()> {
         sqlx::query(
@@ -332,123 +308,18 @@ impl Storage {
     }
 
     /// 批量保存书源（单事务）
-    // ============ 失效书源持久化 ============
-
-    /// 标记书源失效（upsert）
-    pub async fn mark_invalid_source(
-        &self,
-        ns: &str,
-        source_url: &str,
-        error_msg: &str,
-        ts: i64,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO invalid_sources (user_namespace, source_url, error_msg, marked_at)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT (user_namespace, source_url) DO UPDATE SET error_msg = excluded.error_msg, marked_at = excluded.marked_at",
-        )
-        .bind(ns)
-        .bind(source_url)
-        .bind(error_msg)
-        .bind(ts)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// 清除书源失效标记
-    pub async fn clear_invalid_source(&self, ns: &str, source_url: &str) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM invalid_sources WHERE user_namespace = ? AND source_url = ?",
-        )
-        .bind(ns)
-        .bind(source_url)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// 判断书源是否在失效期内
-    pub async fn is_invalid_source(&self, ns: &str, source_url: &str, now: i64) -> bool {
-        let cutoff = now - 24 * 3600 * 1000;
-        let row: Option<(i64,)> = sqlx::query_as(
-            "SELECT marked_at FROM invalid_sources WHERE user_namespace = ? AND source_url = ? AND marked_at >= ?",
-        )
-        .bind(ns)
-        .bind(source_url)
-        .bind(cutoff)
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
-        row.is_some()
-    }
-
-    /// 读取命名空间下标记时间 >= since 的失效记录
-    pub async fn get_invalid_sources(
-        &self,
-        ns: &str,
-        since: i64,
-    ) -> Vec<(String, i64, String)> {
-        let rows: Vec<(String, i64, String)> = sqlx::query_as(
-            "SELECT source_url, marked_at, error_msg FROM invalid_sources WHERE user_namespace = ? AND marked_at >= ?",
-        )
-        .bind(ns)
-        .bind(since)
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
-        rows
-    }
-
-    /// 删除命名空间下全部失效标记
-    pub async fn clear_invalid_sources_all(&self, ns: &str) -> u64 {
-        let res = sqlx::query(
-            "DELETE FROM invalid_sources WHERE user_namespace = ?",
-        )
-        .bind(ns)
-        .execute(&self.pool)
-        .await;
-        res.map(|r| r.rows_affected()).unwrap_or(0)
-    }
-
     pub async fn save_book_sources(
         &self,
         ns: &str,
         sources: &[crate::model::BookSource],
     ) -> Result<()> {
-        self.save_book_sources_counted(ns, sources).await.map(|_| ())
-    }
-
-    /// 同 `save_book_sources`，但返回 (新增条数, 更新条数)。
-    /// 用于自动导入等场景统计"真实入库"数量（去重/覆盖的源不算新增）。
-    pub async fn save_book_sources_counted(
-        &self,
-        ns: &str,
-        sources: &[crate::model::BookSource],
-    ) -> Result<(usize, usize)> {
         let mut tx = self.begin_immediate().await?;
-        let mut inserted = 0usize;
-        let mut updated = 0usize;
         for source in sources {
-            // 先查该源在当前命名空间是否已存在（含 hidden 覆盖行）
-            let existed: Option<(i64,)> = sqlx::query_as(
-                "SELECT 1 FROM book_sources WHERE user_namespace = ?1 AND book_source_url = ?2",
-            )
-            .bind(ns)
-            .bind(&source.book_source_url)
-            .fetch_optional(&mut *tx)
-            .await?;
             upsert_book_source(&mut *tx, ns, source).await?;
-            if existed.is_some() {
-                updated += 1;
-            } else {
-                inserted += 1;
-            }
         }
         tx.commit().await?;
         invalidate_book_sources_cache(self.cache_tag);
-        Ok((inserted, updated))
+        Ok(())
     }
 
     /// 删除书源（连带清理 cookie；非 default 用户删除系统源时写入 hidden 覆盖）
@@ -682,6 +553,57 @@ impl Storage {
         .bind(consec_reset)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// 批量记录搜索结论（单 `BEGIN IMMEDIATE` 事务，避免 SSE 窗口收口时逐源 30+ 次独立提交争抢连接池）
+    pub async fn record_search_outcomes_batch(
+        &self,
+        ns: &str,
+        items: &[(&str, SearchOutcome, i64, i64, i64)],
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut tx = self.begin_immediate().await?;
+        for &(source_url, outcome, lat_ms, intro_hits, intro_count) in items {
+            let ok_delta = (outcome == SearchOutcome::Ok) as i64;
+            let timeout_delta = (outcome == SearchOutcome::Timeout) as i64;
+            let consec_inc = (outcome == SearchOutcome::Fail) as i64;
+            let consec_reset = (outcome == SearchOutcome::Ok) as i64;
+            let fail_ts = if outcome == SearchOutcome::Ok { 0 } else { now };
+            sqlx::query(
+                "INSERT INTO source_stats (user_namespace, source_url, attempts, successes, timeouts, lat_sum_ms, intro_hits, intro_count, consec_failures, last_failure_at, updated_at)
+                 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(user_namespace, source_url) DO UPDATE SET
+                    attempts = attempts + 1,
+                    successes = successes + ?3,
+                    timeouts = timeouts + ?4,
+                    lat_sum_ms = lat_sum_ms + ?5,
+                    intro_hits = intro_hits + ?6,
+                    intro_count = intro_count + ?7,
+                    consec_failures = CASE WHEN ?11 = 1 THEN 0
+                                           WHEN ?8 = 1 THEN consec_failures + 1
+                                           ELSE consec_failures END,
+                    last_failure_at = CASE WHEN ?9 > 0 THEN ?9 ELSE last_failure_at END,
+                    updated_at = ?10",
+            )
+            .bind(ns)
+            .bind(source_url)
+            .bind(ok_delta)
+            .bind(timeout_delta)
+            .bind(lat_ms)
+            .bind(intro_hits)
+            .bind(intro_count)
+            .bind(consec_inc)
+            .bind(fail_ts)
+            .bind(now)
+            .bind(consec_reset)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

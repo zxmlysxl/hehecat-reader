@@ -6,7 +6,6 @@ import {
   Check,
   CheckCheck,
   CheckSquare,
-  Compass,
   Download,
   Lock,
   Ellipsis,
@@ -34,7 +33,6 @@ import { GroupManagerSheet } from "@/features/library/GroupManagerSheet";
 import { GroupPasswordSheet } from "@/features/library/GroupPasswordSheet";
 import { cn } from "@/lib/cn";
 import { buildReaderUrl, cleanChapterTitle, cleanIntro, formatRelativeTime } from "@/lib/format";
-import { requestKeepScreenAwakeNow } from "@/lib/keepScreenAwake";
 import { notify } from "@/stores/toast";
 import { BookCover } from "@/ui/BookCover";
 import { Button, IconButton } from "@/ui/Button";
@@ -45,7 +43,6 @@ import {
   motion,
   PageEnter,
   SPRING_POP,
-  SPRING_SILK,
   SPRING_SNAPPY,
   useReducedMotion,
 } from "@/ui/motion";
@@ -171,77 +168,50 @@ export default function LibraryPage() {
   // 过滤掉后端负数系统伪分组，避免与“全部 / 未分组”重复
   const groups = React.useMemo(() => rawGroups.filter((g) => g.id > 0), [rawGroups]);
 
-  /* 分组密码：session 级解锁缓存（仅本次会话有效，刷新后需重新输） */
-  const [unlockedGroups, setUnlockedGroups] = React.useState<Set<number>>(() => new Set());
+  /* 分组密码：session 级临时解锁（仅本次会话有效，刷新后需重新输；切走立即重新上锁） */
+  const [unlockedGroup, setUnlockedGroup] = React.useState<number | null>(null);
   // 正在请求解锁的分组（null = 不弹密码框）
   const [pwGroup, setPwGroup] = React.useState<BookGroupWithCount | null>(null);
-  // 解锁到期表 { groupId: expireAt } — 每次解锁/访问续期，过期自动加锁
-  const UNLOCK_TTL_MS = 5 * 60 * 1000; // 5 分钟
-  const unlockExpireRef = React.useRef<Map<number, number>>(new Map());
 
-  // “全部”视图永久屏蔽的分组：所有 hasPassword 分组（不管是否已解锁）
-  // 解锁只允许查看该分组本身，不会让里面的书泄漏到“全部”
-  const allPasswordGroupIds = React.useMemo(
-    () => new Set<number>(groups.filter((g) => g.hasPassword).map((g) => g.id)),
-    [groups],
-  );
-  const bookInLockedGroup = React.useCallback(
+  // “全部”视图下始终隐藏的分组 id 集合：所有设置了密码的分组（即使临时解锁过也不在“全部”中显示）
+  const pwGroupIds = React.useMemo(() => {
+    const s = new Set<number>();
+    for (const g of groups) {
+      if (g.hasPassword) s.add(g.id);
+    }
+    return s;
+  }, [groups]);
+
+  // 判断书是否落入任一密码分组（“全部”视图下用于隐藏）
+  const bookInPwGroup = React.useCallback(
     (b: Book): boolean => {
-      if (allPasswordGroupIds.size === 0) return false;
+      if (pwGroupIds.size === 0) return false;
       const ids =
         b.groupIds && b.groupIds.length > 0 ? b.groupIds : b.group > 0 ? [b.group] : [];
-      return ids.some((id) => allPasswordGroupIds.has(id));
+      return ids.some((id) => pwGroupIds.has(id));
     },
-    [allPasswordGroupIds],
+    [pwGroupIds],
   );
 
-  // 点击分组：有密码且未解锁 → 弹密码框；否则直接选中（并续期解锁）
+  // 点击分组：有密码且未临时解锁 → 弹密码框；否则直接选中
   const handleGroupClick = React.useCallback(
     (g: BookGroupWithCount) => {
-      if (g.hasPassword && !unlockedGroups.has(g.id)) {
+      if (g.hasPassword && unlockedGroup !== g.id) {
         setPwGroup(g);
       } else {
         setActiveGroup(g.id);
-        // 已解锁的分组点击 → 续期
-        if (g.hasPassword && unlockedGroups.has(g.id)) {
-          unlockExpireRef.current.set(g.id, Date.now() + UNLOCK_TTL_MS);
-        }
       }
     },
-    [unlockedGroups],
+    [unlockedGroup],
   );
 
   /* ---------------- UI State ---------------- */
   const [activeGroup, setActiveGroup] = React.useState<GroupFilter>("all");
 
-  // 解锁到期自动加锁：每 30 s 检查一次
+  // 切到其他分组（含“全部/未分组”）后立即重新上锁：只保留当前正在查看的临时解锁
   React.useEffect(() => {
-    const timer = setInterval(() => {
-      const now = Date.now();
-      let changed = false;
-      const next = new Set(unlockedGroups);
-      for (const id of next) {
-        const exp = unlockExpireRef.current.get(id);
-        if (exp !== undefined && now >= exp) {
-          next.delete(id);
-          unlockExpireRef.current.delete(id);
-          changed = true;
-        }
-      }
-      if (changed) {
-        setUnlockedGroups(next);
-      }
-    }, 30_000);
-    return () => clearInterval(timer);
-  }, [unlockedGroups]);
-
-  // 如果当前 active 的分组被自动加锁了，回退到“全部”
-  React.useEffect(() => {
-    if (typeof activeGroup === "number" && !unlockedGroups.has(activeGroup) &&
-        groups.some((g) => g.id === activeGroup && g.hasPassword)) {
-      setActiveGroup("all");
-    }
-  }, [unlockedGroups, activeGroup, groups]);
+    setUnlockedGroup((prev) => (prev !== null && prev !== activeGroup ? null : prev));
+  }, [activeGroup]);
   const [searchQuery, setSearchQuery] = React.useState("");
   const [searchFocused, setSearchFocused] = React.useState(false);
   const searchInputRef = React.useRef<HTMLInputElement>(null);
@@ -292,7 +262,11 @@ export default function LibraryPage() {
   }, [searchParams, setSearchParams]);
 
   React.useEffect(() => {
-    if (typeof activeGroup === "number" && groups.length > 0 && !groups.some((g) => g.id === activeGroup)) {
+    if (
+      typeof activeGroup === "number" &&
+      groups.length > 0 &&
+      !groups.some((g) => g.id === activeGroup && g.show !== false)
+    ) {
       setActiveGroup("all");
     }
   }, [activeGroup, groups]);
@@ -374,31 +348,57 @@ export default function LibraryPage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [anySheetOpen, selectMode, exitSelectMode]);
 
-  const ungroupedCount = React.useMemo(
-    () => shelf.filter((b) => isBookInGroup(b, "ungrouped")).length,
-    [shelf],
+  const hiddenGroupIds = React.useMemo(
+    () => new Set(groups.filter((g) => g.show === false).map((g) => g.id)),
+    [groups],
   );
 
-  const updatedCount = React.useMemo(() => shelf.filter((b) => getUnreadCount(b) > 0).length, [shelf]);
+  const visibleGroups = React.useMemo(
+    () => groups.filter((g) => g.show !== false),
+    [groups],
+  );
 
-  // 「继续阅读」展台：最近一次翻阅的书 + 其余最近在读
+  const publicShelf = React.useMemo(() => {
+    if (hiddenGroupIds.size === 0) return shelf;
+    return shelf.filter((b) => {
+      const ids =
+        b.groupIds && b.groupIds.length > 0
+          ? b.groupIds
+          : b.group > 0
+            ? [b.group]
+            : [];
+      return !ids.some((id) => hiddenGroupIds.has(id));
+    });
+  }, [shelf, hiddenGroupIds]);
+
+  const ungroupedCount = React.useMemo(
+    () => publicShelf.filter((b) => isBookInGroup(b, "ungrouped")).length,
+    [publicShelf],
+  );
+
+  const updatedCount = React.useMemo(
+    () => publicShelf.filter((b) => getUnreadCount(b) > 0).length,
+    [publicShelf],
+  );
+
+  // 「继续阅读」展台：最近一次翻阅的书 + 其余最近在读（排除私密隐藏分组）
   const recentReading = React.useMemo(
     () =>
-      shelf
+      publicShelf
         .filter((b) => b.durChapterTime > 0)
         .sort((a, b) => b.durChapterTime - a.durChapterTime)
         .slice(0, 4),
-    [shelf],
+    [publicShelf],
   );
 
   const trimmedQuery = searchQuery.trim();
 
   const visibleBooks = React.useMemo(() => {
     const q = trimmedQuery.toLowerCase();
-    const filtered = shelf.filter((b) => {
+    const filtered = publicShelf.filter((b) => {
       if (!isBookInGroup(b, activeGroup)) return false;
-      // “全部”视图隐藏落入上锁分组的书（避免泄露密码分组里的书）
-      if (activeGroup === "all" && bookInLockedGroup(b)) return false;
+      // “全部”视图始终隐藏落入密码分组的书（即使分组被临时解锁过，解锁后也不显示在“全部”）
+      if (activeGroup === "all" && bookInPwGroup(b)) return false;
       if (!q) return true;
       return (
         b.name.toLowerCase().includes(q) ||
@@ -419,13 +419,7 @@ export default function LibraryPage() {
       }
       return (b.durChapterTime || b.createdAt || 0) - (a.durChapterTime || a.createdAt || 0);
     });
-  }, [shelf, activeGroup, trimmedQuery, sortBy, bookInLockedGroup]);
-
-  // “全部”标签的可见书数（已过滤未解锁分组内的书）
-  const allVisibleCount = React.useMemo(
-    () => shelf.reduce((n, b) => (bookInLockedGroup(b) ? n : n + 1), 0),
-    [shelf, bookInLockedGroup],
-  );
+  }, [publicShelf, activeGroup, trimmedQuery, sortBy, bookInPwGroup]);
 
   const showHero =
     !shelfLoading &&
@@ -463,10 +457,7 @@ export default function LibraryPage() {
     setImportOpen(true);
   };
 
-  const readBook = (book: Book) => {
-    requestKeepScreenAwakeNow();
-    navigate(buildReaderUrl(book.bookUrl, book.durChapterIndex));
-  };
+  const readBook = (book: Book) => navigate(buildReaderUrl(book.bookUrl, book.durChapterIndex));
 
   const clearFilters = () => {
     setActiveGroup("all");
@@ -499,30 +490,114 @@ export default function LibraryPage() {
     }
   };
 
+  // Live background cache progress list on bookshelf (supports multiple books concurrently)
+  const [quickCacheJobs, setQuickCacheJobs] = React.useState<
+    Record<
+      string,
+      {
+        bookUrl: string;
+        bookName: string;
+        cached: number;
+        total: number;
+        title: string;
+      }
+    >
+  >({});
+  const quickCacheStopsRef = React.useRef<Map<string, () => void>>(new Map());
+
+  React.useEffect(() => {
+    const stops = quickCacheStopsRef.current;
+    return () => {
+      for (const stop of stops.values()) stop();
+      stops.clear();
+    };
+  }, []);
+
+  const removeQuickCacheJob = React.useCallback((bookUrl: string) => {
+    const stop = quickCacheStopsRef.current.get(bookUrl);
+    if (stop) {
+      stop();
+      quickCacheStopsRef.current.delete(bookUrl);
+    }
+    setQuickCacheJobs((prev) => {
+      if (!(bookUrl in prev)) return prev;
+      const next = { ...prev };
+      delete next[bookUrl];
+      return next;
+    });
+  }, []);
+
+  const handleCancelQuickCache = async (bookUrl: string, bookName: string) => {
+    removeQuickCacheJob(bookUrl);
+    try {
+      await featuresApi.cancelCacheBook({ url: bookUrl });
+    } catch {
+      // ignore if already finished
+    }
+    notify.info(`已取消《${bookName}》整书缓存`);
+  };
+
   const handleQuickCache = (book: Book) => {
     if (isLocalBook(book)) {
       notify.info("本地书籍无需网络缓存");
       return;
     }
-    notify.info(`已启动《${book.name}》整书后台缓存`);
+    // Re-attach cleanly if already tracking this book
+    quickCacheStopsRef.current.get(book.bookUrl)?.();
+    setQuickCacheJobs((prev) => ({
+      ...prev,
+      [book.bookUrl]: {
+        bookUrl: book.bookUrl,
+        bookName: book.name,
+        cached: prev[book.bookUrl]?.cached ?? 0,
+        total: book.totalChapterNum || prev[book.bookUrl]?.total || 0,
+        title: "正在准备目录…",
+      },
+    }));
     const stop = featuresApi.cacheBookStream(
       { url: book.bookUrl },
       {
         onData: (p) => {
-          if (p.finished) {
-            notify.success(`《${book.name}》已缓存 ${p.cached} 章`);
-            stop();
-          } else if (p.error) {
-            notify.error(`《${book.name}》缓存异常：${p.error}`);
-            stop();
+          if (p.finished || p.cancelled) {
+            removeQuickCacheJob(book.bookUrl);
+            if (p.error) {
+              notify.error(`《${book.name}》缓存异常：${p.error}`);
+            } else if (p.cancelled) {
+              notify.info(`已取消《${book.name}》缓存`);
+            } else {
+              notify.success(`《${book.name}》已缓存 ${p.cached} 章`);
+            }
+            return;
           }
+          if (p.error) {
+            removeQuickCacheJob(book.bookUrl);
+            notify.error(`《${book.name}》缓存异常：${p.error}`);
+            return;
+          }
+          setQuickCacheJobs((prev) => ({
+            ...prev,
+            [book.bookUrl]: {
+              bookUrl: book.bookUrl,
+              bookName: book.name,
+              cached: p.cached,
+              total: p.total || book.totalChapterNum || 0,
+              title: p.title || "",
+            },
+          }));
         },
         onError: (err) => {
+          removeQuickCacheJob(book.bookUrl);
           notify.error(err.message || "启动缓存失败");
         },
       },
     );
+    quickCacheStopsRef.current.set(book.bookUrl, stop);
   };
+
+  const activeQuickCacheList = React.useMemo(
+    () => Object.values(quickCacheJobs),
+    [quickCacheJobs],
+  );
 
   const toggleSelect = (bookUrl: string) => {
     setSelectedUrls((prev) => {
@@ -599,40 +674,29 @@ export default function LibraryPage() {
   });
 
   return (
-    <PageEnter className="mx-auto flex min-h-full w-full max-w-6xl flex-col px-4 pt-3 pb-24 sm:px-6 md:px-10 md:pt-8">
-      {/* 1. Page Header & Utility Bar (Mobile hides redundant title already shown in AppShell top bar) */}
-      <section className="mb-3.5 flex flex-col justify-between gap-2.5 border-b border-line/70 pb-3 md:mb-6 md:gap-4 md:border-line md:pb-5 lg:flex-row lg:items-end">
-        <div className={cn("min-w-0", updatedCount === 0 && "hidden md:block")}>
-          <p className="mb-1.5 hidden text-[11px] font-medium tracking-[0.22em] text-accent/90 uppercase md:block">
-            GOOD STORIES, QUIET MOMENTS
-          </p>
-          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-            <h1 className="hidden font-serif text-2xl font-semibold tracking-wide text-ink md:block md:text-[28px]">
-              书架
-            </h1>
-            {shelf.length > 0 ? (
-              <span className="hidden text-xs text-ink-muted tabular-nums md:inline">
-                共 {shelf.length} 本藏书
-              </span>
-            ) : null}
-            {updatedCount > 0 ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveGroup("all");
-                  setSortBy("unread");
-                }}
-                title="按未读更新优先排序"
-                className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-accent/25 bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent transition-colors hover:border-accent/45 hover:bg-accent/15 tabular-nums"
-              >
-                <BellDot className="size-3" />
-                {updatedCount} 本有更新
-              </button>
-            ) : null}
-          </div>
-          <p className="mt-1.5 hidden max-w-2xl text-[13px] leading-relaxed text-ink-muted sm:block">
-            收纳你的故事，每一次打开都从上次停下的地方继续。
-          </p>
+    <PageEnter className="mx-auto flex min-h-full w-full max-w-6xl flex-col px-4 pt-3 pb-24 sm:px-6 md:px-10 md:pt-5">
+      {/* 1. Quiet Single-Row Utility Bar (Content-First: no duplicate h1/kicker/tagline) */}
+      <section className="mb-4 flex flex-col justify-between gap-2.5 border-b border-line/70 pb-3 md:flex-row md:items-center md:gap-4">
+        <div className="flex min-w-0 items-center gap-3">
+          {publicShelf.length > 0 ? (
+            <span className="text-xs text-ink-muted tabular-nums">
+              {publicShelf.length} 本藏书
+            </span>
+          ) : null}
+          {updatedCount > 0 ? (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveGroup("all");
+                setSortBy("unread");
+              }}
+              title="按未读更新优先排序"
+              className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-accent transition-opacity hover:opacity-80 tabular-nums"
+            >
+              <BellDot className="size-3.5" />
+              {updatedCount} 本有更新
+            </button>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 lg:shrink-0 lg:flex-nowrap">
@@ -660,7 +724,7 @@ export default function LibraryPage() {
             {!searchQuery && !searchFocused ? (
               <kbd
                 aria-hidden
-                className="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 items-center justify-center rounded border border-line-strong/80 bg-subtle px-1.5 py-0.5 font-mono text-[10px] leading-none text-ink-muted sm:inline-flex"
+                className="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 items-center justify-center rounded border border-line-strong/80 bg-subtle px-1.5 py-0.5 font-mono text-xs leading-none text-ink-muted sm:inline-flex"
               >
                 /
               </kbd>
@@ -729,7 +793,7 @@ export default function LibraryPage() {
               >
                 {(close) => (
                   <div>
-                    <p className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-ink-muted">
+                    <p className="px-2.5 pt-1 pb-1.5 text-xs font-medium text-ink-muted">
                       排序方式
                     </p>
                     {(["recent", "unread", "title"] as const).map((key) => (
@@ -803,26 +867,101 @@ export default function LibraryPage() {
         </div>
       </section>
 
-      {/* 2. Continue Reading Spotlight (Desktop Hero — hidden on mobile to keep shelf calm & avoid box-in-box duplication) */}
-      <AnimatePresence initial={false}>
-        {showHero ? (
-          <motion.section
-            key="continue-hero"
-            initial={reduced ? { opacity: 0 } : { opacity: 0, y: -8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={reduced ? { opacity: 0 } : { opacity: 0, y: -6 }}
-            transition={reduced ? { duration: 0.12 } : SPRING_SILK}
-            className="mb-6 hidden md:block md:mb-7"
+      {/* Live Book Cache Progress Strip (supports multiple concurrent books, each with live progress & cancel) */}
+      {activeQuickCacheList.length > 0 ? (
+        <section className="mb-4 divide-y divide-line/60 border-b border-line/60">
+          {activeQuickCacheList.map((job) => {
+            const pct =
+              job.total > 0 ? Math.min(100, Math.round((job.cached / job.total) * 100)) : 0;
+            return (
+              <div key={job.bookUrl} className="space-y-1.5 py-2.5 first:pt-0">
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Download className="size-3.5 shrink-0 text-accent" />
+                    <span className="truncate font-medium text-ink">
+                      正在缓存《{job.bookName}》
+                    </span>
+                    {job.title ? (
+                      <span className="hidden truncate text-ink-muted sm:inline">
+                        · {job.title}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-3 tabular-nums">
+                    <span className="font-mono text-ink-secondary">
+                      {job.cached}
+                      {job.total > 0 ? ` / ${job.total} 章 (${pct}%)` : " 章"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelQuickCache(job.bookUrl, job.bookName)}
+                      className="cursor-pointer font-medium text-danger transition-opacity hover:opacity-75"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+                <div className="h-1 w-full overflow-hidden rounded-full bg-subtle">
+                  <div
+                    className="h-full rounded-full bg-accent transition-[width] duration-200"
+                    style={{
+                      width: `${job.total > 0 ? Math.max(2, pct) : 10}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      ) : null}
+
+      {/* 2. Quiet Single-Line Continue Reading Strip (replaces bulky SaaS Hero Card so covers appear above the fold) */}
+      {showHero && recentReading[0] ? (
+        <section className="mb-4 flex items-center justify-between gap-3 border-b border-line/60 pb-3.5">
+          <button
+            type="button"
+            onClick={() => readBook(recentReading[0])}
+            className="group flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left"
           >
-            <ContinueReadingSpotlight
-              primary={recentReading[0]}
-              others={recentReading.slice(1)}
-              onRead={readBook}
-              onInspect={openInspector}
+            <BookCover
+              src={getBookCover(recentReading[0])}
+              referer={recentReading[0].origin}
+              title={recentReading[0].name}
+              author={recentReading[0].author}
+              interactive={false}
+              className="w-8 shrink-0"
             />
-          </motion.section>
-        ) : null}
-      </AnimatePresence>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                <span className="text-xs text-ink-muted">继续阅读</span>
+                <span className="truncate font-serif text-sm font-semibold text-ink transition-colors group-hover:text-accent">
+                  {recentReading[0].name}
+                </span>
+                <span className="truncate text-xs text-ink-muted">
+                  {cleanChapterTitle(recentReading[0].durChapterTitle) ||
+                    `第 ${recentReading[0].durChapterIndex + 1} 章`}
+                </span>
+              </div>
+            </div>
+          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => openInspector(recentReading[0], "toc")}
+            >
+              目录
+            </Button>
+            <Button
+              size="xs"
+              variant="primary"
+              onClick={() => readBook(recentReading[0])}
+            >
+              续读
+            </Button>
+          </div>
+        </section>
+      ) : null}
 
       {/* 3. Group Tabs Row */}
       <div className="mb-4 flex items-center justify-between gap-2 md:mb-5">
@@ -830,20 +969,20 @@ export default function LibraryPage() {
           <GroupPill
             active={activeGroup === "all"}
             label="全部"
-            count={allVisibleCount}
+            count={publicShelf.length}
             onClick={() => setActiveGroup("all")}
           />
-          {groups.map((g) => (
+          {visibleGroups.map((g) => (
             <GroupPill
               key={g.id}
               active={activeGroup === g.id}
               label={g.name}
               count={g.bookCount}
-              locked={Boolean(g.hasPassword) && !unlockedGroups.has(g.id)}
+              locked={Boolean(g.hasPassword) && g.id !== unlockedGroup}
               onClick={() => handleGroupClick(g)}
             />
           ))}
-          {groups.length > 0 && ungroupedCount > 0 ? (
+          {visibleGroups.length > 0 && ungroupedCount > 0 ? (
             <GroupPill
               active={activeGroup === "ungrouped"}
               label="未分组"
@@ -881,7 +1020,7 @@ export default function LibraryPage() {
                 <span className="tabular-nums">{shelf.length}</span> 本
               </span>
               {trimmedQuery ? (
-                <span className="inline-flex items-center gap-1 rounded-full border border-accent/25 bg-accent-soft px-2 py-0.5 text-[11px] text-accent">
+                <span className="inline-flex items-center gap-1 rounded-full border border-accent/25 bg-accent-soft px-2 py-0.5 text-xs text-accent">
                   关键词：{trimmedQuery}
                   <button
                     type="button"
@@ -897,7 +1036,7 @@ export default function LibraryPage() {
             <button
               type="button"
               onClick={clearFilters}
-              className="cursor-pointer text-[11px] font-medium text-ink-muted underline-offset-4 transition-colors hover:text-ink hover:underline"
+              className="cursor-pointer text-xs font-medium text-ink-muted underline-offset-4 transition-colors hover:text-ink hover:underline"
             >
               重置筛选
             </button>
@@ -918,11 +1057,11 @@ export default function LibraryPage() {
             ))}
           </div>
         ) : (
-          <div className="divide-y divide-line/70 md:flex md:flex-col md:gap-3 md:divide-y-0">
+          <div className="divide-y divide-line/50">
             {Array.from({ length: 6 }).map((_, i) => (
               <div
                 key={i}
-                className="flex items-center gap-3.5 py-3.5 md:gap-4 md:rounded-2xl md:border md:border-line md:bg-elevated/60 md:p-4"
+                className="flex items-center gap-3.5 py-4 md:gap-4 md:px-2"
               >
                 <div className="aspect-3/4 w-14 shrink-0 animate-pulse rounded bg-subtle sm:w-16" />
                 <div className="flex-1 space-y-2">
@@ -990,7 +1129,7 @@ export default function LibraryPage() {
           ))}
         </div>
       ) : (
-        <div className="divide-y divide-line/70 md:flex md:flex-col md:gap-3 md:divide-y-0">
+        <div className="divide-y divide-line/50">
           {visibleBooks.map((book) => (
             <ShelfListCard key={book.bookUrl} {...cardHandlers(book)} />
           ))}
@@ -1008,7 +1147,7 @@ export default function LibraryPage() {
             className="surface-glass fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom,0px))] left-1/2 z-40 flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-line-strong/80 px-3 py-2 shadow-[var(--shadow-float)] sm:flex-nowrap sm:gap-2 sm:rounded-full sm:px-3.5 md:bottom-6"
           >
             <div className="flex items-center gap-1.5 pr-1 pl-1 text-xs font-medium text-ink tabular-nums">
-              <span className="flex size-5 items-center justify-center rounded-full bg-accent-soft text-[11px] font-semibold text-accent">
+              <span className="flex size-5 items-center justify-center rounded-full bg-accent-soft text-xs font-semibold text-accent">
                 {selectedUrls.size}
               </span>
               <span className="text-ink-secondary">
@@ -1039,7 +1178,7 @@ export default function LibraryPage() {
             >
               {(close) => (
                 <div className="max-h-60 overflow-y-auto">
-                  <p className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-ink-muted">
+                  <p className="px-2.5 pt-1 pb-1 text-xs font-medium text-ink-muted">
                     移至目标分组
                   </p>
                   <PopoverItem
@@ -1119,14 +1258,14 @@ export default function LibraryPage() {
                 </p>
               </div>
               <div className="flex items-center gap-2 pt-1">
-                <span className="rounded-full border border-accent/25 bg-accent-soft px-2.5 py-0.5 font-mono text-[11px] font-medium text-accent">
+                <span className="rounded-full border border-accent/25 bg-accent-soft px-2.5 py-0.5 font-mono text-xs font-medium text-accent">
                   .TXT
                 </span>
-                <span className="rounded-full border border-accent/25 bg-accent-soft px-2.5 py-0.5 font-mono text-[11px] font-medium text-accent">
+                <span className="rounded-full border border-accent/25 bg-accent-soft px-2.5 py-0.5 font-mono text-xs font-medium text-accent">
                   .EPUB
                 </span>
                 {dragFileCount > 1 ? (
-                  <span className="rounded-full border border-line bg-subtle px-2.5 py-0.5 text-[11px] text-ink-muted tabular-nums">
+                  <span className="rounded-full border border-line bg-subtle px-2.5 py-0.5 text-xs text-ink-muted tabular-nums">
                     检测到 {dragFileCount} 个文件
                   </span>
                 ) : null}
@@ -1167,12 +1306,7 @@ export default function LibraryPage() {
         group={pwGroup}
         onClose={() => setPwGroup(null)}
         onVerified={(id) => {
-          setUnlockedGroups((prev) => {
-            const next = new Set(prev);
-            next.add(id);
-            return next;
-          });
-          unlockExpireRef.current.set(id, Date.now() + UNLOCK_TTL_MS);
+          setUnlockedGroup(id);
           setActiveGroup(id);
           setPwGroup(null);
         }}
@@ -1182,213 +1316,6 @@ export default function LibraryPage() {
 }
 
 /* ---------------- Sub-components ---------------- */
-
-function ContinueReadingSpotlight({
-  primary,
-  others,
-  onRead,
-  onInspect,
-}: {
-  primary: Book;
-  others: Book[];
-  onRead: (book: Book) => void;
-  onInspect: (book: Book, tab: InspectorTab) => void;
-}) {
-  const pct = getProgressPct(primary);
-  const unread = getUnreadCount(primary);
-  const remaining = getRemainingChapters(primary);
-  const chapterLabel = cleanChapterTitle(primary.durChapterTitle);
-  const lastReadLabel = formatRelativeTime(primary.durChapterTime);
-  const metaParts = [primary.author?.trim(), primary.originName?.trim()].filter(Boolean);
-
-  return (
-    <div className="relative overflow-hidden rounded-2xl border border-line bg-elevated/90 shadow-[var(--shadow-sm)]">
-      {/* Subtle warm editorial wash */}
-      <div
-        aria-hidden
-        className="pointer-events-none absolute -top-20 -right-16 size-64 rounded-full bg-accent/[0.06] blur-3xl"
-      />
-
-      <div className="relative grid gap-5 p-4 sm:p-5 lg:grid-cols-[minmax(0,1fr)_270px] lg:gap-6 lg:p-6">
-        {/* Primary Spotlight Book */}
-        <div className="flex min-w-0 items-start gap-4 sm:gap-5">
-          <button
-            type="button"
-            onClick={() => onRead(primary)}
-            aria-label={`继续阅读《${primary.name}》`}
-            className="relative w-20 shrink-0 cursor-pointer outline-none sm:w-24"
-          >
-            <BookCover
-              src={getBookCover(primary)}
-              referer={primary.origin}
-              title={primary.name}
-              author={primary.author}
-              pageEdges
-              interactive
-            />
-            {unread > 0 ? (
-              <span className="pointer-events-none absolute -top-1.5 -right-1.5 z-20 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-bold leading-none text-accent-ink shadow-sm ring-2 ring-elevated tabular-nums">
-                +{unread > 99 ? "99" : unread}
-              </span>
-            ) : null}
-          </button>
-
-          <div className="flex min-w-0 flex-1 flex-col justify-between self-stretch">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1 rounded-full border border-accent/25 bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent">
-                  <BookOpen className="size-3" />
-                  继续阅读
-                </span>
-                {lastReadLabel ? (
-                  <span className="text-[11px] text-ink-muted">
-                    上次阅读 · {lastReadLabel}
-                  </span>
-                ) : null}
-                {unread > 0 ? (
-                  <span className="rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-semibold leading-none text-accent-ink tabular-nums">
-                    新更 {unread} 章
-                  </span>
-                ) : null}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => onRead(primary)}
-                className="mt-2 block max-w-full cursor-pointer text-left outline-none group"
-              >
-                <h2 className="truncate font-serif text-lg font-semibold tracking-wide text-ink transition-colors group-hover:text-accent sm:text-xl">
-                  {primary.name}
-                </h2>
-              </button>
-
-              {metaParts.length > 0 ? (
-                <p className="mt-0.5 truncate text-xs text-ink-muted">
-                  {metaParts.join(" · ")}
-                </p>
-              ) : null}
-
-              {chapterLabel ? (
-                <p className="mt-2 truncate text-xs text-ink-secondary">
-                  读至：{chapterLabel}
-                </p>
-              ) : null}
-            </div>
-
-            {/* Progress + Actions */}
-            <div className="mt-3.5 space-y-3">
-              {primary.totalChapterNum > 0 ? (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted tabular-nums">
-                    <span>
-                      第 {Math.min(primary.durChapterIndex + 1, primary.totalChapterNum)} /{" "}
-                      {primary.totalChapterNum} 章
-                      {remaining > 0 ? ` · 剩余 ${remaining} 章` : " · 已追平最新"}
-                    </span>
-                    <span className="font-semibold text-accent">{pct}%</span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-subtle">
-                    <div
-                      className="h-full rounded-full bg-accent transition-[width] duration-300"
-                      style={{ width: `${Math.max(2, pct)}%` }}
-                    />
-                  </div>
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap items-center gap-2">
-                <Button variant="primary" size="sm" onClick={() => onRead(primary)}>
-                  <BookOpen className="size-3.5" />
-                  展卷续读
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => onInspect(primary, "toc")}
-                >
-                  <ListTree className="size-3.5" />
-                  目录
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => onInspect(primary, "overview")}
-                >
-                  <Info className="size-3.5" />
-                  详情
-                </Button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Secondary Recently Read Rail */}
-        {others.length > 0 ? (
-          <div className="flex flex-col justify-between border-t border-line/80 pt-3.5 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-5">
-            <p className="mb-2 text-[11px] font-medium tracking-wider text-ink-muted uppercase">
-              最近翻阅
-            </p>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 lg:grid-cols-1">
-              {others.map((book) => {
-                const bPct = getProgressPct(book);
-                const bUnread = getUnreadCount(book);
-                return (
-                  <button
-                    key={book.bookUrl}
-                    type="button"
-                    onClick={() => onRead(book)}
-                    className="group flex min-w-0 cursor-pointer items-center gap-2.5 rounded-xl border border-transparent bg-subtle/45 px-2.5 py-2 text-left transition-colors hover:border-line hover:bg-subtle/90"
-                  >
-                    <div className="w-8 shrink-0">
-                      <BookCover
-                        src={getBookCover(book)}
-                        referer={book.origin}
-                        title={book.name}
-                        author={book.author}
-                        interactive={false}
-                      />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <p className="truncate text-xs font-medium text-ink transition-colors group-hover:text-accent">
-                          {book.name}
-                        </p>
-                        {bUnread > 0 ? (
-                          <span className="shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[9px] font-bold leading-none text-accent-ink tabular-nums">
-                            +{bUnread > 99 ? "99" : bUnread}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="mt-1 flex items-center gap-2">
-                        {book.totalChapterNum > 0 ? (
-                          <>
-                            <div className="h-1 flex-1 overflow-hidden rounded-full bg-bg">
-                              <div
-                                className="h-full rounded-full bg-accent/80"
-                                style={{ width: `${Math.max(3, bPct)}%` }}
-                              />
-                            </div>
-                            <span className="shrink-0 text-[10px] text-ink-muted tabular-nums">
-                              {bPct}%
-                            </span>
-                          </>
-                        ) : (
-                          <span className="truncate text-[10px] text-ink-muted">
-                            {formatRelativeTime(book.durChapterTime) || "继续阅读"}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
-      </div>
-    </div>
-  );
-}
 
 function EmptyShelfGuide({
   onSearch,
@@ -1400,62 +1327,27 @@ function EmptyShelfGuide({
   onImport: () => void;
 }) {
   return (
-    <div className="rounded-2xl border border-dashed border-line-strong/80 bg-elevated/60 px-6 py-12 sm:px-10">
+    <div className="border-y border-line/70 py-14 text-center">
       <EmptyView
-        compact
-        icon={<BookOpen className="size-5 text-accent" />}
-        title="你的私人书房还是空的"
-        description="全网聚合搜书、在书海画廊逛排行榜，或直接将本地 .txt / .epub 拖入此页面开始阅读。"
+        icon={<BookOpen className="size-5" />}
+        title="书架空空如也"
+        description="从书源搜索一本书、去书海逛逛，或拖入本地 TXT / EPUB 电子书"
+        action={
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <Button variant="primary" size="sm" onClick={onSearch}>
+              <Search className="size-3.5" />
+              搜索找书
+            </Button>
+            <Button variant="secondary" size="sm" onClick={onExplore}>
+              去书海
+            </Button>
+            <Button variant="ghost" size="sm" onClick={onImport}>
+              <Upload className="size-3.5" />
+              导入本地书
+            </Button>
+          </div>
+        }
       />
-      <div className="mx-auto mt-4 grid max-w-2xl grid-cols-1 gap-3 sm:grid-cols-3">
-        <button
-          type="button"
-          onClick={onSearch}
-          className="group flex cursor-pointer flex-col items-start gap-2 rounded-2xl border border-line bg-elevated p-4 text-left transition-all hover:border-accent/45 hover:shadow-[var(--shadow-sm)]"
-        >
-          <span className="flex size-9 items-center justify-center rounded-xl bg-accent-soft text-accent transition-transform group-hover:scale-105">
-            <Search className="size-4" />
-          </span>
-          <div>
-            <p className="font-serif text-sm font-semibold text-ink">全网聚合搜索</p>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-ink-muted">
-              多书源实时并行找书，支持一键试读与入架
-            </p>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={onExplore}
-          className="group flex cursor-pointer flex-col items-start gap-2 rounded-2xl border border-line bg-elevated p-4 text-left transition-all hover:border-accent/45 hover:shadow-[var(--shadow-sm)]"
-        >
-          <span className="flex size-9 items-center justify-center rounded-xl bg-subtle text-ink-secondary transition-colors group-hover:bg-accent-soft group-hover:text-accent">
-            <Compass className="size-4" />
-          </span>
-          <div>
-            <p className="font-serif text-sm font-semibold text-ink">逛书海画廊</p>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-ink-muted">
-              按书店频道与分类榜单发现口碑好书
-            </p>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={onImport}
-          className="group flex cursor-pointer flex-col items-start gap-2 rounded-2xl border border-line bg-elevated p-4 text-left transition-all hover:border-accent/45 hover:shadow-[var(--shadow-sm)]"
-        >
-          <span className="flex size-9 items-center justify-center rounded-xl bg-subtle text-ink-secondary transition-colors group-hover:bg-accent-soft group-hover:text-accent">
-            <Upload className="size-4" />
-          </span>
-          <div>
-            <p className="font-serif text-sm font-semibold text-ink">导入本地藏书</p>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-ink-muted">
-              点击选取或直接拖入 TXT / EPUB 文件
-            </p>
-          </div>
-        </button>
-      </div>
     </div>
   );
 }
@@ -1479,22 +1371,20 @@ function GroupPill({
       type="button"
       onClick={onClick}
       className={cn(
-        "relative z-10 inline-flex shrink-0 cursor-pointer items-center gap-1.5 py-1.5 text-[13px] whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent/60 md:rounded-full md:px-3.5 md:text-xs md:font-medium",
-        active
-          ? "font-semibold text-accent"
-          : "text-ink-muted hover:text-ink md:hover:bg-subtle",
+        "relative z-10 inline-flex shrink-0 cursor-pointer items-center gap-1.5 py-1.5 text-[13px] whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent/60",
+        active ? "font-semibold text-ink" : "text-ink-muted hover:text-ink",
       )}
     >
       {active ? (
         <motion.span
           layoutId="library-group-pill"
           transition={reduced ? { duration: 0 } : SPRING_SNAPPY}
-          className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-accent md:inset-0 md:-z-10 md:h-auto md:rounded-full md:border md:border-accent/35 md:bg-accent-soft"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-accent"
         />
       ) : null}
       {locked ? <Lock className="size-3 shrink-0 text-ink-muted" /> : null}
       <span>{label}</span>
-      <span className={cn("text-[11px] tabular-nums", active ? "text-accent/85" : "opacity-70")}>
+      <span className={cn("text-xs tabular-nums", active ? "text-accent/85" : "opacity-70")}>
         {count}
       </span>
     </button>
@@ -1740,12 +1630,12 @@ function ShelfGridCard({
             {unread > 0 ? (
               <span
                 title={`有 ${unread} 章未读更新`}
-                className="pointer-events-none absolute -top-1.5 -right-1.5 z-20 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-bold leading-none text-accent-ink shadow-md ring-2 ring-bg tabular-nums"
+                className="pointer-events-none absolute -top-1.5 -right-1.5 z-20 rounded-full bg-accent px-1.5 py-0.5 text-xs font-bold leading-none text-accent-ink shadow-md ring-2 ring-bg tabular-nums"
               >
                 +{unread > 99 ? "99" : unread}
               </span>
             ) : local ? (
-              <span className="pointer-events-none absolute top-2 left-2 z-20 rounded-md bg-black/60 px-1.5 py-0.5 text-[9px] font-medium tracking-wider text-white/95 backdrop-blur-xs">
+              <span className="pointer-events-none absolute top-2 left-2 z-20 rounded-md bg-black/60 px-1.5 py-0.5 text-xs font-medium tracking-wider text-white/95 backdrop-blur-xs">
                 本地
               </span>
             ) : null}
@@ -1786,14 +1676,14 @@ function ShelfGridCard({
           <Highlight text={book.name} query={query} />
         </p>
         {book.author?.trim() ? (
-          <p title={book.author} className="mt-0.5 truncate px-0.5 text-[11.5px] text-ink-muted">
+          <p title={book.author} className="mt-0.5 truncate px-0.5 text-xs text-ink-muted">
             <Highlight text={book.author.trim()} query={query} />
           </p>
         ) : null}
         {progressText ? (
           <p
             title={progressText}
-            className="mt-1 flex items-center justify-center gap-1 truncate px-0.5 text-[11px] text-ink-muted tabular-nums"
+            className="mt-1 flex items-center justify-center gap-1 truncate px-0.5 text-xs text-ink-muted tabular-nums"
           >
             <span className="truncate">{progressText}</span>
             {started && book.totalChapterNum > 0 ? (
@@ -1855,10 +1745,10 @@ function ShelfListCard({
         onInspect("overview");
       }}
       className={cn(
-        "group relative flex cursor-pointer select-none items-center gap-3.5 py-3.5 transition-colors active:bg-subtle/55 md:gap-4 md:rounded-2xl md:border md:bg-elevated md:p-4 md:transition-all md:hover:border-accent/45 md:hover:shadow-[var(--shadow-sm)]",
+        "group relative flex cursor-pointer select-none items-center gap-3.5 py-4 transition-colors hover:bg-subtle/35 active:bg-subtle/50 md:gap-4 md:px-2",
         selectMode && selected
-          ? "rounded-xl bg-accent-soft/20 px-2 md:border-accent md:px-4 md:ring-1 md:ring-accent/40"
-          : "md:border-line",
+          ? "rounded-xl bg-accent-soft/25 px-2.5 ring-1 ring-accent/35"
+          : "",
       )}
     >
       {selectMode ? (
@@ -1882,7 +1772,7 @@ function ShelfListCard({
           interactive={false}
         />
         {unread > 0 ? (
-          <span className="pointer-events-none absolute -top-1.5 -right-1.5 z-10 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-bold leading-none text-accent-ink shadow-sm ring-2 ring-elevated tabular-nums">
+          <span className="pointer-events-none absolute -top-1.5 -right-1.5 z-10 rounded-full bg-accent px-1.5 py-0.5 text-xs font-bold leading-none text-accent-ink shadow-sm ring-2 ring-elevated tabular-nums">
             +{unread > 99 ? "99" : unread}
           </span>
         ) : null}
@@ -1894,14 +1784,14 @@ function ShelfListCard({
             <Highlight text={book.name} query={query} />
           </p>
           {local ? (
-            <span className="shrink-0 rounded-full border border-line bg-subtle px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-secondary">
+            <span className="shrink-0 rounded-md border border-line bg-subtle/70 px-1.5 py-0.5 text-xs font-medium leading-none text-ink-secondary">
               本地
             </span>
           ) : null}
           {groupNames.slice(0, 2).map((name) => (
             <span
               key={name}
-              className="hidden shrink-0 rounded-full border border-line bg-subtle/70 px-2 py-0.5 text-[10px] leading-none text-ink-muted sm:inline-flex"
+              className="hidden shrink-0 rounded-full border border-line bg-subtle/70 px-2 py-0.5 text-xs leading-none text-ink-muted sm:inline-flex"
             >
               {name}
             </span>
@@ -1930,14 +1820,14 @@ function ShelfListCard({
                 style={{ width: `${started ? Math.max(3, pct) : 0}%` }}
               />
             </div>
-            <span className="truncate text-[11.5px] text-ink-secondary tabular-nums">
+            <span className="truncate text-xs text-ink-secondary tabular-nums">
               {progressText}
               {started ? ` (${finished ? "已追平" : `${pct}%`})` : ""}
               {chapterTitle ? ` · ${chapterTitle}` : ""}
             </span>
           </div>
         ) : chapterTitle ? (
-          <p className="truncate text-[11.5px] text-ink-secondary">读至：{chapterTitle}</p>
+          <p className="truncate text-xs text-ink-secondary">读至：{chapterTitle}</p>
         ) : null}
 
         {intro ? (
@@ -1946,7 +1836,17 @@ function ShelfListCard({
       </div>
 
       {!selectMode ? (
-        <div onClick={(e) => e.stopPropagation()} className="flex shrink-0 items-center gap-1">
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.stopPropagation();
+            }
+          }}
+          className="flex shrink-0 items-center gap-1"
+        >
           <Button
             size="xs"
             variant="subtle"

@@ -1,11 +1,13 @@
 import * as React from "react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
+import type { ParagraphCommentBucket } from "@/api/endpoints";
 import { cn } from "@/lib/cn";
 import { ensureReaderFontLoaded, resolveReaderFontFamily } from "@/lib/readerFonts";
 import type { ReadingNote } from "@/stores/notes";
 import { usePrefsStore } from "@/stores/prefs";
 import {
   ChapterEndColophon,
+  ParagraphCommentPill,
   renderHighlightedText,
   type JumpSignal,
   type PageProgressInfo,
@@ -18,6 +20,8 @@ export interface ScrollCanvasProps {
   totalChapters: number;
   parsed: ParsedChapter;
   notesByPara: Map<number, ReadingNote[]>;
+  commentStatsByPara?: Map<number, ParagraphCommentBucket>;
+  onOpenParagraphComments?: (paraIndex: number) => void;
   jumpSignal: JumpSignal;
   hasPrevChapter: boolean;
   hasNextChapter: boolean;
@@ -64,6 +68,8 @@ export function ScrollCanvas({
   totalChapters,
   parsed,
   notesByPara,
+  commentStatsByPara,
+  onOpenParagraphComments,
   jumpSignal,
   hasPrevChapter,
   hasNextChapter,
@@ -107,28 +113,53 @@ export function ScrollCanvas({
   const virtuosoRef = React.useRef<VirtuosoHandle>(null);
   const lastJumpNonceRef = React.useRef(-1);
   const lastParaRef = React.useRef(0);
+  const lastReportedRef = React.useRef<{ paraIndex: number; ratioKey: number }>({
+    paraIndex: -1,
+    ratioKey: -1,
+  });
+  const scrollRafRef = React.useRef<number | null>(null);
 
-  const reportScrollMetrics = React.useCallback(() => {
+  const reportScrollMetricsNow = React.useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
     const maxScroll = Math.max(1, el.scrollHeight - el.clientHeight);
-    const ratio = el.scrollHeight <= el.clientHeight + 2 ? 1 : Math.min(1, Math.max(0, el.scrollTop / maxScroll));
+    const ratio =
+      el.scrollHeight <= el.clientHeight + 2
+        ? 1
+        : Math.min(1, Math.max(0, el.scrollTop / maxScroll));
 
     let paraIndex = lastParaRef.current;
     if (!useVirtual) {
       const containerTop = el.getBoundingClientRect().top + 80;
       const paraEls = el.querySelectorAll<HTMLElement>("[data-para-index]");
-      for (const p of paraEls) {
-        if (p.getBoundingClientRect().bottom >= containerTop) {
-          const idx = Number(p.getAttribute("data-para-index"));
-          if (Number.isFinite(idx)) {
-            paraIndex = idx;
-            break;
-          }
+      // Binary search first paragraph with bottom >= containerTop in O(log N) layout reads
+      let lo = 0;
+      let hi = paraEls.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (paraEls[mid]!.getBoundingClientRect().bottom < containerTop) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      if (lo < paraEls.length) {
+        const idx = Number(paraEls[lo]!.getAttribute("data-para-index"));
+        if (Number.isFinite(idx)) {
+          paraIndex = idx;
         }
       }
       lastParaRef.current = paraIndex;
     }
+
+    const ratioKey = Math.round(ratio * 500);
+    if (
+      lastReportedRef.current.paraIndex === paraIndex &&
+      lastReportedRef.current.ratioKey === ratioKey
+    ) {
+      return;
+    }
+    lastReportedRef.current = { paraIndex, ratioKey };
 
     onProgressChange({
       page: 0,
@@ -137,6 +168,23 @@ export function ScrollCanvas({
       paraIndex,
     });
   }, [onProgressChange, useVirtual]);
+
+  const reportScrollMetrics = React.useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      reportScrollMetricsNow();
+    });
+  }, [reportScrollMetricsNow]);
+
+  React.useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
 
   // Apply jump signal (chapter start, end, bookmark, note, cross-device sync)
   React.useEffect(() => {
@@ -298,6 +346,14 @@ export function ScrollCanvas({
     onToggleHud();
   };
 
+  const handleCanvasKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onToggleHud();
+    }
+  };
+
   const renderParagraphRow = (idx: number) => {
     const isTtsCurrent = ttsActive && ttsParaIndex === idx;
     if (parsed.kind === "html" && parsed.htmlBlocks) {
@@ -330,6 +386,7 @@ export function ScrollCanvas({
 
     const para = parsed.paragraphs[idx] ?? "";
     const paraNotes = notesByPara.get(idx);
+    const commentBucket = commentStatsByPara?.get(idx);
     return (
       <p
         key={idx}
@@ -354,6 +411,13 @@ export function ScrollCanvas({
         )}
       >
         {renderHighlightedText(para, paraNotes)}
+        {commentBucket && commentBucket.count > 0 && onOpenParagraphComments ? (
+          <ParagraphCommentPill
+            count={commentBucket.count}
+            isAuthor={commentBucket.is_author_comment}
+            onClick={() => onOpenParagraphComments(idx)}
+          />
+        ) : null}
       </p>
     );
   };
@@ -361,7 +425,7 @@ export function ScrollCanvas({
   const chapterHeader = React.useMemo(
     () => (
       <header className="pt-5 pb-5 safe-t md:pt-11">
-        <p className="font-mono text-[11px] tracking-[0.14em] text-ink-muted uppercase">
+        <p className="font-mono text-xs tracking-[0.14em] text-ink-muted uppercase">
           第 {chapterIndex + 1} 章{totalChapters > 0 ? ` / ${totalChapters}` : ""}
         </p>
         <h1
@@ -448,7 +512,14 @@ export function ScrollCanvas({
 
   if (useVirtual) {
     return (
-      <div onPointerDown={handlePointerDown} onClick={handleCanvasClick} className="h-full w-full">
+      <div
+        role="button"
+        tabIndex={0}
+        onPointerDown={handlePointerDown}
+        onClick={handleCanvasClick}
+        onKeyDown={handleCanvasKeyDown}
+        className="h-full w-full"
+      >
         <Virtuoso
           ref={virtuosoRef}
           scrollerRef={(el) => {

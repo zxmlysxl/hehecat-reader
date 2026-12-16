@@ -4,13 +4,14 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   EyeOff,
   Filter,
   History,
   Layers,
   Plus,
   Search,
-  Sparkles,
   Square,
   X,
 } from "lucide-react";
@@ -43,12 +44,11 @@ import {
 import { Popover, PopoverItem } from "@/ui/Popover";
 
 const SEARCH_BATCH_SIZE = 50;
+const SEARCH_PAGE_SIZE = 20;
 const EASE_OUT_QUINT = [0.22, 1, 0.36, 1] as const;
 
 interface AggregatedBook {
   key: string;
-  /** 渲染用唯一 id：key 可能因书源返回空书名/作者而重复，绝不能单独用作 React key */
-  uid: string;
   primary: SearchBook;
   sources: SearchBook[];
 }
@@ -75,9 +75,41 @@ function normalizeBookKey(name?: string, author?: string): string {
   return `${n}::${a}`;
 }
 
+const PLACEHOLDER_COVER_RE =
+  /(?:defaultnovelimage|nocover|no_cover|nopic|no_pic|noimg|default_cover|defaultcover|\/0\.(?:jpg|jpeg|png|gif|webp)(?:[?#]|$))/i;
+
+function isPlaceholderCoverUrl(url?: string | null): boolean {
+  const s = url?.trim();
+  if (!s) return true;
+  return PLACEHOLDER_COVER_RE.test(s);
+}
+
+function pickBestCover(
+  primary: SearchBook,
+  secondary: SearchBook,
+): { coverUrl?: string; coverReferer?: string } {
+  const pUrl = primary.coverUrl?.trim() || "";
+  const sUrl = secondary.coverUrl?.trim() || "";
+  if (pUrl && !isPlaceholderCoverUrl(pUrl)) {
+    return { coverUrl: pUrl, coverReferer: primary.origin || primary.bookSourceUrl };
+  }
+  if (sUrl && !isPlaceholderCoverUrl(sUrl)) {
+    return { coverUrl: sUrl, coverReferer: secondary.origin || secondary.bookSourceUrl };
+  }
+  if (pUrl) {
+    return { coverUrl: pUrl, coverReferer: primary.origin || primary.bookSourceUrl };
+  }
+  if (sUrl) {
+    return { coverUrl: sUrl, coverReferer: secondary.origin || secondary.bookSourceUrl };
+  }
+  return {};
+}
+
 function scoreCandidate(b: SearchBook): number {
   let score = 0;
-  if (b.coverUrl?.trim()) score += 4;
+  if (b.coverUrl?.trim()) {
+    score += isPlaceholderCoverUrl(b.coverUrl) ? 1 : 4;
+  }
   if (cleanIntro(b.intro).length > 15) score += 3;
   if (cleanChapterTitle(b.latestChapterTitle)) score += 3;
   if (b.wordCount?.trim()) score += 1;
@@ -96,12 +128,7 @@ function mergeSearchBooks(
     const key = normalizeBookKey(item.name, item.author);
     const existing = next.get(key);
     if (!existing) {
-      next.set(key, {
-        key,
-        uid: `${key}#${item.bookUrl}`,
-        primary: item,
-        sources: [item],
-      });
+      next.set(key, { key, primary: item, sources: [item] });
       continue;
     }
     const originId = `${item.origin || item.bookSourceUrl || ""}::${item.bookUrl}`;
@@ -109,25 +136,19 @@ function mergeSearchBooks(
       (s) => `${s.origin || s.bookSourceUrl || ""}::${s.bookUrl}` === originId,
     );
     const updatedSources = alreadyHas ? existing.sources : [...existing.sources, item];
-    const betterPrimary =
-      scoreCandidate(item) > scoreCandidate(existing.primary)
-        ? {
-            ...item,
-            coverUrl: item.coverUrl || existing.primary.coverUrl,
-            intro: cleanIntro(item.intro) ? item.intro : existing.primary.intro,
-            latestChapterTitle:
-              cleanChapterTitle(item.latestChapterTitle) || existing.primary.latestChapterTitle,
-          }
-        : {
-            ...existing.primary,
-            coverUrl: existing.primary.coverUrl || item.coverUrl,
-            intro: cleanIntro(existing.primary.intro) ? existing.primary.intro : item.intro,
-            latestChapterTitle:
-              cleanChapterTitle(existing.primary.latestChapterTitle) || item.latestChapterTitle,
-          };
+    const preferIncoming = scoreCandidate(item) > scoreCandidate(existing.primary);
+    const winner = preferIncoming ? item : existing.primary;
+    const loser = preferIncoming ? existing.primary : item;
+    const bestCover = pickBestCover(winner, loser);
+    const betterPrimary = {
+      ...winner,
+      coverUrl: bestCover.coverUrl,
+      intro: cleanIntro(winner.intro) ? winner.intro : loser.intro,
+      latestChapterTitle:
+        cleanChapterTitle(winner.latestChapterTitle) || loser.latestChapterTitle,
+    };
     next.set(key, {
       key,
-      uid: existing.uid,
       primary: betterPrimary,
       sources: updatedSources,
     });
@@ -156,14 +177,10 @@ export default function DiscoverPage() {
   const clearSearchHistory = usePrefsStore((s) => s.clearSearchHistory);
 
   // Share shelf cache so we know which books are already in library
-  // refreshOnMount "always"：书架在其他页面增删后，回到搜索页必须拿到最新列表，
-  // 否则会一直显示"已在书房"（缓存 30s 的旧快照）。
   const { data: shelf = [] } = useQuery({
     queryKey: ["shelf"],
     queryFn: () => booksApi.getShelf(),
-    staleTime: 0,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: true,
+    staleTime: 30_000,
   });
 
   // Load source list lite for source group filtering
@@ -184,32 +201,15 @@ export default function DiscoverPage() {
     return Array.from(set).sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
   }, [sourcesLite]);
 
-  // 书架 URL → 书名 映射。
-  // 关键防御：部分书源会把 URL 拼成共享的空参数模板
-  // （如 .../bookInfo?resourceId=），所有书拿到同一个 bookUrl。
-  // 这种情况下"URL 命中"并不代表这本书在架，必须再用书名核对。
   const shelfLookup = React.useMemo(() => {
     const urls = new Set<string>();
-    const nameByUrl = new Map<string, string>();
+    const keys = new Set<string>();
     for (const b of shelf) {
       urls.add(b.bookUrl);
-      if (b.name) nameByUrl.set(b.bookUrl, b.name);
+      keys.add(normalizeBookKey(b.name, b.author));
     }
-    return { urls, nameByUrl };
+    return { urls, keys };
   }, [shelf]);
-
-  /** 搜索结果是否真的在书房：URL 命中 且 书名一致（防止共享空模板 URL 误判） */
-  const isOnShelf = React.useCallback(
-    (bookUrl?: string | null, name?: string | null) => {
-      if (!bookUrl || !shelfLookup.urls.has(bookUrl)) return false;
-      const shelfName = shelfLookup.nameByUrl.get(bookUrl);
-      if (!shelfName) return true;
-      if (!name) return false;
-      const norm = (v: string) => v.replace(/\s+/g, "").toLowerCase();
-      return norm(shelfName) === norm(name);
-    },
-    [shelfLookup],
-  );
 
   /* ---------------- Search State ---------------- */
   const currentUserKey = useAuthStore((s) => s.user?.username ?? "__local__");
@@ -328,6 +328,7 @@ export default function DiscoverPage() {
         setSearchedCount(0);
         setLastIndex(-1);
         setIsEnd(false);
+        setCurrentPage(1);
         addSearchHistory(trimmed);
       }
 
@@ -433,20 +434,10 @@ export default function DiscoverPage() {
         const primary = validSources.some((s) => s.bookUrl === item.primary.bookUrl)
           ? item.primary
           : validSources[0]!;
-        list.push({ key: item.key, uid: item.uid, primary, sources: validSources });
+        list.push({ key: item.key, primary, sources: validSources });
       } else {
         list.push(item);
       }
-    }
-
-    // 保证 uid 唯一（同一本书可能因多个书源合并异常而出现重复 key）
-    const seen = new Set<string>();
-    for (let i = 0; i < list.length; i++) {
-      const it = list[i]!;
-      let u = it.uid ?? `${it.key}#${i}`;
-      while (seen.has(u)) u = `${u}~${i}`;
-      seen.add(u);
-      it.uid = u;
     }
 
     return list.sort((a, b) => {
@@ -458,12 +449,35 @@ export default function DiscoverPage() {
     });
   }, [resultMap, hideNoLatest, activeQuery]);
 
+  const [currentPage, setCurrentPage] = React.useState(1);
+  const totalPages = Math.max(1, Math.ceil(displayedResults.length / SEARCH_PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const pagedResults = React.useMemo(
+    () =>
+      displayedResults.slice((safePage - 1) * SEARCH_PAGE_SIZE, safePage * SEARCH_PAGE_SIZE),
+    [displayedResults, safePage],
+  );
+
+  React.useEffect(() => {
+    setCurrentPage(1);
+  }, [hideNoLatest]);
+
+  const reduced = useReducedMotion();
+
+  const handlePageChange = React.useCallback(
+    (nextPage: number) => {
+      const clamped = Math.max(1, Math.min(totalPages, nextPage));
+      setCurrentPage(clamped);
+      window.scrollTo({ top: 0, behavior: reduced ? "auto" : "smooth" });
+    },
+    [totalPages, reduced],
+  );
+
   const progressPct = React.useMemo(() => {
     if (!streaming && hasSearched) return 100;
     return Math.min(96, Math.round((batchCount / SEARCH_BATCH_SIZE) * 100));
   }, [streaming, hasSearched, batchCount]);
 
-  const reduced = useReducedMotion();
   const totalSourceHits = React.useMemo(
     () => displayedResults.reduce((sum, item) => sum + item.sources.length, 0),
     [displayedResults],
@@ -483,16 +497,12 @@ export default function DiscoverPage() {
           transition={{ duration: 0.32, ease: EASE_OUT_QUINT }}
           className="mx-auto flex min-h-[68vh] max-w-2xl flex-col items-center justify-center py-10"
         >
-          <div className="mb-8 text-center">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-elevated/80 px-3 py-1 text-[11px] font-medium tracking-[0.14em] text-accent">
-              <Sparkles className="size-3" />
-              多源流式检索引擎
-            </span>
-            <h1 className="mt-4 font-serif text-3xl font-semibold tracking-tight text-ink sm:text-4xl">
+          <div className="mb-7 text-center">
+            <h1 className="font-serif text-2xl font-semibold tracking-tight text-ink sm:text-3xl">
               全网搜索
             </h1>
-            <p className="mt-2.5 text-sm text-ink-muted">
-              输入书名或作者，实时聚合多书源结果并一键加入书架
+            <p className="mt-2 text-xs text-ink-muted">
+              输入书名或作者，聚合多书源结果
             </p>
           </div>
 
@@ -686,7 +696,7 @@ export default function DiscoverPage() {
           {/* Streaming Sonar Progress Bar (flat hairline strip on mobile, frosted card on desktop) */}
           <section
             aria-live="polite"
-            className="space-y-2 border-b border-line/70 pb-3 md:space-y-2.5 md:rounded-2xl md:border md:border-line md:bg-elevated/85 md:px-4 md:py-3 md:shadow-[var(--shadow-sm)] md:backdrop-blur-md"
+            className="space-y-2 border-b border-line/70 pb-3 md:space-y-2.5"
           >
             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
               <div className="flex min-w-0 items-center gap-2 text-xs">
@@ -826,14 +836,14 @@ export default function DiscoverPage() {
           {/* Aggregated Results Grid */}
           {displayedResults.length === 0 ? (
             streaming ? (
-              <div className="divide-y divide-line/70 md:grid md:grid-cols-1 md:gap-4 md:divide-y-0 lg:grid-cols-2">
+              <div className="grid grid-cols-1 lg:grid-cols-2 lg:gap-x-8">
                 {Array.from({ length: 6 }).map((_, i) => (
                   <motion.div
                     key={i}
                     initial={reduced ? false : { opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ delay: reduced ? 0 : i * 0.05, duration: 0.3, ease: EASE_OUT_QUINT }}
-                    className="flex gap-3.5 py-4 md:gap-4 md:rounded-2xl md:border md:border-line md:bg-elevated/65 md:p-4"
+                    className="flex gap-3.5 py-4 md:gap-4"
                   >
                     <div className="aspect-3/4 w-20 shrink-0 animate-pulse rounded bg-subtle sm:w-22" />
                     <div className="flex-1 space-y-2.5 py-1">
@@ -889,38 +899,74 @@ export default function DiscoverPage() {
               </motion.div>
             )
           ) : (
-            <div className="divide-y divide-line/70 md:grid md:grid-cols-1 md:gap-4 md:divide-y-0 lg:grid-cols-2">
-              <AnimatePresence initial={false}>
-                {displayedResults.map((item, itemIdx) => (
-                  <DiscoverResultCard
-                    key={item.uid ?? `${item.key}#${itemIdx}`}
-                    item={item}
-                    reduced={Boolean(reduced)}
-                    onShelf={item.sources.some((src) =>
-                      isOnShelf(src.bookUrl, src.name ?? item.primary.name),
-                    )}
-                    saving={savingBookKey === item.key}
-                    onOpen={() =>
-                      setInspectorBook({
-                        ...item.primary,
-                        tocUrl: item.primary.tocUrl ?? undefined,
-                      })
-                    }
-                    onRead={(onShelf) =>
-                      navigate(
-                        buildReaderUrl(
-                          item.primary.bookUrl,
-                          0,
-                          onShelf ? undefined : item.primary.origin || item.primary.bookSourceUrl,
-                        ),
-                      )
-                    }
-                    onAdd={(e) => void handleAddToShelf(e, item)}
-                  />
-                ))}
-              </AnimatePresence>
+            <div className="grid grid-cols-1 lg:grid-cols-2 lg:gap-x-8">
+              {pagedResults.map((item) => (
+                <DiscoverResultCard
+                  key={item.key}
+                  item={item}
+                  reduced={Boolean(reduced)}
+                  onShelf={
+                    shelfLookup.urls.has(item.primary.bookUrl) || shelfLookup.keys.has(item.key)
+                  }
+                  saving={savingBookKey === item.key}
+                  onOpen={() =>
+                    setInspectorBook({
+                      ...item.primary,
+                      tocUrl: item.primary.tocUrl ?? undefined,
+                    })
+                  }
+                  onRead={(onShelf) =>
+                    navigate(
+                      buildReaderUrl(
+                        item.primary.bookUrl,
+                        0,
+                        onShelf ? undefined : item.primary.origin || item.primary.bookSourceUrl,
+                      ),
+                    )
+                  }
+                  onAdd={(e) => void handleAddToShelf(e, item)}
+                />
+              ))}
             </div>
           )}
+
+          {/* Pagination & Next Batch Controls */}
+          {displayedResults.length > 0 && (totalPages > 1 || (!isEnd && !streaming)) ? (
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              {totalPages > 1 ? (
+                <>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={safePage <= 1}
+                    onClick={() => handlePageChange(safePage - 1)}
+                  >
+                    <ChevronLeft className="size-4" />
+                    上一页
+                  </Button>
+                  <span className="inline-flex min-w-[96px] items-center justify-center rounded-full border border-line bg-elevated/70 px-3 py-1 font-mono text-xs text-ink-secondary tabular-nums">
+                    第 {safePage} / {totalPages} 页
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={safePage >= totalPages}
+                    onClick={() => handlePageChange(safePage + 1)}
+                  >
+                    下一页
+                    <ChevronRight className="size-4" />
+                  </Button>
+                </>
+              ) : null}
+
+              {!isEnd && !streaming && safePage >= totalPages ? (
+                <Button size="sm" variant="primary" onClick={loadNextBatch}>
+                  <Plus className="size-3.5" />
+                  加载更多书源
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
 
           {/* Streaming tail hint: calm, non-blocking signal that more is arriving */}
           <AnimatePresence>
@@ -990,16 +1036,30 @@ function DiscoverResultCard({
       ),
     [item.sources],
   );
+  const coverCandidates = React.useMemo(() => {
+    const real: Array<{ src: string; referer?: string }> = [];
+    const fallback: Array<{ src: string; referer?: string }> = [];
+    const seen = new Set<string>();
+    const add = (src?: string | null, referer?: string) => {
+      const s = src?.trim();
+      if (!s || seen.has(s)) return;
+      seen.add(s);
+      if (isPlaceholderCoverUrl(s)) {
+        fallback.push({ src: s, referer });
+      } else {
+        real.push({ src: s, referer });
+      }
+    };
+    add(book.coverUrl, book.origin || book.bookSourceUrl);
+    for (const s of item.sources) {
+      add(s.coverUrl, s.origin || s.bookSourceUrl);
+    }
+    return [...real, ...fallback];
+  }, [book.coverUrl, book.origin, book.bookSourceUrl, item.sources]);
   const shelfState: "shelf" | "saving" | "idle" = onShelf ? "shelf" : saving ? "saving" : "idle";
 
   return (
-    <motion.article
-      layout={reduced ? false : "position"}
-      initial={reduced ? false : { opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.97 }}
-      whileHover={reduced ? undefined : { y: -2 }}
-      transition={SPRING_SILK}
+    <article
       role="button"
       tabIndex={0}
       onClick={onOpen}
@@ -1010,7 +1070,7 @@ function DiscoverResultCard({
           onOpen();
         }
       }}
-      className="group flex cursor-pointer gap-3.5 py-4 outline-none transition-colors duration-200 active:bg-subtle/35 focus-visible:ring-2 focus-visible:ring-accent/50 md:gap-4 md:rounded-2xl md:border md:border-line md:bg-elevated/85 md:p-4 md:shadow-[var(--shadow-sm)] md:transition-[border-color,background-color,box-shadow] md:hover:border-line-strong md:hover:bg-elevated md:hover:shadow-[var(--shadow-float)]"
+      className="group flex cursor-pointer gap-3.5 border-b border-line/50 py-4 outline-none transition-colors duration-150 hover:bg-subtle/35 active:bg-subtle/45 focus-visible:ring-2 focus-visible:ring-accent/50 md:gap-4 md:px-2"
     >
       <div className="relative w-20 shrink-0 self-start sm:w-22">
         {sourceCount > 1 ? (
@@ -1021,8 +1081,9 @@ function DiscoverResultCard({
           />
         ) : null}
         <BookCover
-          src={book.coverUrl}
-          referer={book.origin || book.bookSourceUrl}
+          src={coverCandidates[0]?.src ?? book.coverUrl}
+          referer={coverCandidates[0]?.referer ?? (book.origin || book.bookSourceUrl)}
+          fallbackSources={coverCandidates.slice(1)}
           title={book.name}
           author={book.author}
           pageEdges={false}
@@ -1157,7 +1218,7 @@ function DiscoverResultCard({
           </AnimatePresence>
         </div>
       </div>
-    </motion.article>
+    </article>
   );
 }
 
