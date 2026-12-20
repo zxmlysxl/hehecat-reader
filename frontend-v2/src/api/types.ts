@@ -141,8 +141,6 @@ export type SearchBook = BookInfo & {
   originCount?: number;
   origins?: string[];
   bookSourceUrl?: string;
-  /** 该源本次搜索的真实测速耗时（毫秒），由后端换源 SSE 回传 */
-  latencyMs?: number;
 };
 
 export interface BookChapter {
@@ -210,13 +208,6 @@ export interface BookSourceLite {
   enabled: boolean;
   bookSourceType: number;
   published?: boolean;
-}
-
-export interface PagedBookSources {
-  list: BookSource[];
-  total: number;
-  page: number;
-  pageSize: number;
 }
 
 export interface BookSource extends BookSourceLite {
