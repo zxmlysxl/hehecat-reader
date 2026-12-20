@@ -10,12 +10,12 @@ import {
   Trash2,
 } from "lucide-react";
 
-import { rssApi, rssAutoImportApi } from "@/api/endpoints";
-import type { RssArticle, RssAutoImportConfig, RssSource } from "@/api/types";
+import { rssApi } from "@/api/endpoints";
+import type { RssArticle, RssSource } from "@/api/types";
 import { cn } from "@/lib/cn";
 import { notify } from "@/stores/toast";
 import { Button } from "@/ui/Button";
-import { EmptyView, Spinner, Switch } from "@/ui/Controls";
+import { EmptyView, Spinner } from "@/ui/Controls";
 import { Input } from "@/ui/Input";
 
 /** RSS 订阅页：源列表 → 文章列表 → 正文 */
@@ -30,11 +30,7 @@ export default function RssPage() {
   const [contentLoading, setContentLoading] = React.useState(false);
   const [subUrl, setSubUrl] = React.useState("");
   const [importing, setImporting] = React.useState(false);
-  const [cfg, setCfg] = React.useState<RssAutoImportConfig | null>(null);
-  const [listUrlDraft, setListUrlDraft] = React.useState("");
-  const [running, setRunning] = React.useState(false);
   const fileRef = React.useRef<HTMLInputElement | null>(null);
-  const listUrlTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const loadSources = React.useCallback(async () => {
     try {
@@ -48,21 +44,10 @@ export default function RssPage() {
     }
   }, []);
 
-  const loadConfig = React.useCallback(async () => {
-    try {
-      const c = await rssAutoImportApi.status();
-      setCfg(c);
-      setListUrlDraft(c.listUrl);
-      setRunning(c.running);
-    } catch {
-      /* 非管理员忽略 */
-    }
-  }, []);
 
   React.useEffect(() => {
     void loadSources();
-    void loadConfig();
-  }, [loadSources, loadConfig]);
+  }, [loadSources]);
 
   // 选中源 → 拉文章
   React.useEffect(() => {
@@ -162,35 +147,6 @@ export default function RssPage() {
     }
   };
 
-  const saveCfg = async (fields: Partial<RssAutoImportConfig>) => {
-    setCfg((c) => (c ? { ...c, ...fields } : c));
-    try {
-      const next = await rssAutoImportApi.saveConfig(fields);
-      setCfg(next);
-      setListUrlDraft(next.listUrl);
-    } catch (e) {
-      notify.error(e instanceof Error ? e.message : "保存失败");
-      void loadConfig();
-    }
-  };
-
-  const onListUrlChange = (v: string) => {
-    setListUrlDraft(v);
-    if (listUrlTimer.current) clearTimeout(listUrlTimer.current);
-    listUrlTimer.current = setTimeout(() => void saveCfg({ listUrl: v }), 600);
-  };
-
-  const runSync = async () => {
-    try {
-      const res = await rssAutoImportApi.run();
-      notify.success(res.message || "已在后台开始同步");
-      setRunning(true);
-      void loadConfig();
-    } catch (e) {
-      notify.error(e instanceof Error ? e.message : "启动失败");
-    }
-  };
-
   const current = sources.find((s) => s.sourceUrl === selected) || null;
 
   return (
@@ -242,55 +198,6 @@ export default function RssPage() {
           订阅
         </Button>
       </div>
-
-      {/* 自动同步 */}
-      {cfg && (
-        <div className="space-y-3 rounded-2xl border border-line bg-elevated/60 p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold">订阅源自动同步</h3>
-              <p className="text-xs text-muted">
-                定时从合集站增量拉取新的订阅源（上次：
-                {cfg.lastRunAt ? new Date(cfg.lastRunAt).toLocaleString("zh-CN") : "从未"}
-                {cfg.lastResult ? ` · ${cfg.lastResult.slice(0, 60)}` : ""}）
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <Switch checked={cfg.enabled} onChange={(v) => void saveCfg({ enabled: v })} />
-              <Button size="sm" variant="secondary" disabled={running} onClick={() => void runSync()}>
-                <RefreshCw className={cn("size-3.5", running && "animate-spin")} />
-                立即同步
-              </Button>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="shrink-0 text-xs text-muted">列表页地址</span>
-            <Input
-              value={listUrlDraft}
-              onChange={(e) => onListUrlChange(e.target.value)}
-              className="min-w-0 flex-1"
-            />
-            <select
-              value={cfg.scheduleType}
-              onChange={(e) =>
-                void saveCfg({ scheduleType: e.target.value as "daily" | "weekly" })
-              }
-              className="rounded-lg border border-line bg-elevated px-2 py-1.5 text-xs"
-            >
-              <option value="daily">每天</option>
-              <option value="weekly">每周</option>
-            </select>
-            <Input
-              value={cfg.dailyTime}
-              onChange={(e) => void saveCfg({ dailyTime: e.target.value })}
-              className="w-24"
-            />
-          </div>
-          {cfg.taskState === "running" ? (
-            <p className="text-xs text-muted">{cfg.taskProgress || "同步中…"}</p>
-          ) : null}
-        </div>
-      )}
 
       {/* 三栏 */}
       <div className="grid gap-3 lg:grid-cols-[240px_minmax(0,320px)_minmax(0,1fr)]">

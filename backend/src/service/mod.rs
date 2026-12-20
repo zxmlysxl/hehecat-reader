@@ -20,5 +20,6 @@ pub mod login;
 pub mod rss;
 pub mod rss_import;
 pub mod schedule;
+pub mod scheduler;
 pub mod search;
 pub mod tts;

@@ -31,6 +31,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { fileDownloadUrl, fontFileUrl } from "@/api/client";
 import { featuresApi } from "@/api/endpoints";
 import { AutoImportSection } from "@/features/settings/AutoImportSection";
+import { RssAutoImportSection } from "@/features/settings/RssAutoImportSection";
 import type { CustomFont, HttpTts, RestoreReport } from "@/api/types";
 import { cn } from "@/lib/cn";
 import { formatBytes, formatRelativeTime, formatUptime } from "@/lib/format";
@@ -2362,8 +2363,13 @@ function AccountSection() {
         </SettingsCard>
       </SettingsSection>
 
-      {/* Remote Book Source Auto Import (admin only) */}
-      {isMulti && isAdmin ? <AutoImportSection /> : null}
+      {/* 自动同步：书源自动导入 + RSS 订阅源自动同步（同一个调度计时器，各自独立开关） */}
+      {isMulti && isAdmin ? (
+        <>
+          <AutoImportSection />
+          <RssAutoImportSection />
+        </>
+      ) : null}
 
       {/* Seamless Admin Users Management */}
       {isMulti && isAdmin ? <UsersSection /> : null}

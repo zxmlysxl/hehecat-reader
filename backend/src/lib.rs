@@ -156,10 +156,9 @@ impl AppConfig {
         service::local_sync::spawn_local_sync(storage.clone());
         // 定时书架更新检查（每 10 分钟）
         service::schedule::spawn_schedule_jobs(storage.clone());
-        // 远程书源自动导入（按命名空间配置，检查间隔 10 分钟）
-        service::auto_import::spawn_auto_import_job(storage.clone());
-        // RSS 订阅源自动同步（按命名空间配置，检查间隔 10 分钟）
-        service::rss_import::spawn_rss_auto_import_job(storage.clone());
+        // 自动同步统一调度器：书源自动导入 + RSS 订阅源自动同步共用一个计时器（10 分钟），
+        // 两个任务各有独立开关与执行时间配置。
+        service::scheduler::spawn_auto_sync_scheduler(storage.clone());
         // 自动备份（每天 READER_AUTO_BACKUP_HOUR，默认 03:00）
         service::schedule::spawn_auto_backup_job(storage.clone());
         let app = api::router(self.clone(), storage);

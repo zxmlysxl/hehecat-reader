@@ -442,43 +442,39 @@ fn parse_hm(s: &str) -> (u32, u32) {
     (h, m)
 }
 
-/// 启动定时任务：每 10 分钟检查一次各命名空间的配置，到期则执行
-pub fn spawn_auto_import_job(storage: Storage) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(10 * 60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let now = chrono::Local::now();
-            let namespaces = storage.schedule_namespaces().await;
-            for ns in namespaces {
-                let mut cfg = load_config(&storage, &ns).await;
-                if !cfg.enabled {
-                    continue;
-                }
-                if !should_run_at(&cfg, &now) {
-                    continue;
-                }
-                match run_once(&storage, &ns, &mut cfg).await {
-                    Ok(r) => {
-                        tracing::info!(
-                            "自动导入书源 [{}]: {}（扫描 {} 条，删除 {} 个失效源）",
-                            ns,
-                            r.last_id,
-                            r.scanned,
-                            r.deleted_invalid
-                        );
-                    }
-                    Err(e) => {
-                        cfg.last_run_at = chrono::Utc::now().timestamp_millis();
-                        cfg.last_result = format!("失败: {e:#}");
-                        let _ = save_config(&storage, &ns, &cfg).await;
-                        tracing::warn!("自动导入书源 [{ns}] 失败: {e:#}");
-                    }
-                }
+/// 定时调度单次检查：由统一调度器（service::scheduler）每 10 分钟调用一次。
+/// 每个命名空间读自己的 autoImport 配置（enabled / 执行时间独立控制）。
+pub async fn run_scheduled_tick(storage: &Storage, now: &chrono::DateTime<chrono::Local>) {
+    let namespaces = storage.schedule_namespaces().await;
+    for ns in namespaces {
+        let mut cfg = load_config(storage, &ns).await;
+        if !cfg.enabled {
+            continue;
+        }
+        if is_running(&ns) {
+            continue;
+        }
+        if !should_run_at(&cfg, now) {
+            continue;
+        }
+        match run_once(storage, &ns, &mut cfg).await {
+            Ok(r) => {
+                tracing::info!(
+                    "自动导入书源 [{}]: {}（扫描 {} 条，删除 {} 个失效源）",
+                    ns,
+                    r.last_id,
+                    r.scanned,
+                    r.deleted_invalid
+                );
+            }
+            Err(e) => {
+                cfg.last_run_at = chrono::Utc::now().timestamp_millis();
+                cfg.last_result = format!("失败: {e:#}");
+                let _ = save_config(storage, &ns, &cfg).await;
+                tracing::warn!("自动导入书源 [{ns}] 失败: {e:#}");
             }
         }
-    });
+    }
 }
 
 /// 正在跑后台任务的命名空间（防止重复触发）
