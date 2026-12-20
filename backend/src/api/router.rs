@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::api::{assets, auth, auto_import, books, features, files, search, sources, user_config};
+use crate::api::{assets, auth, auto_import, books, features, files, rss, search, sources, user_config};
 use crate::storage::Storage;
 
 /// 统一 API 返回结构（`isSuccess` / `errorMsg` / `data`，camelCase；默认 `T = Value` 保持 100% 向后兼容）
@@ -331,6 +331,46 @@ pub fn router(config: crate::AppConfig, storage: Storage) -> axum::Router {
         .route(
             "/reader3/autoImportRun",
             post(auto_import::auto_import_run),
+        )
+        .route(
+            "/reader3/getRssSources",
+            get(rss::get_rss_sources).post(rss::get_rss_sources),
+        )
+        .route(
+            "/reader3/saveRssSource",
+            post(rss::save_rss_source),
+        )
+        .route(
+            "/reader3/deleteRssSource",
+            post(rss::delete_rss_source),
+        )
+        .route(
+            "/reader3/importRssSources",
+            post(rss::import_rss_sources),
+        )
+        .route(
+            "/reader3/saveFromRemoteRssSource",
+            post(rss::save_from_remote_rss_source),
+        )
+        .route(
+            "/reader3/getRssArticles",
+            post(rss::get_rss_articles),
+        )
+        .route(
+            "/reader3/getRssArticleContent",
+            post(rss::get_rss_article_content),
+        )
+        .route(
+            "/reader3/rssAutoImportPreview",
+            get(rss::rss_auto_import_preview).post(rss::rss_auto_import_preview),
+        )
+        .route(
+            "/reader3/rssAutoImportConfig",
+            post(rss::rss_auto_import_save_config),
+        )
+        .route(
+            "/reader3/rssAutoImportRun",
+            post(rss::rss_auto_import_run),
         )
         .route(
             "/reader3/getAvailableBookSource",

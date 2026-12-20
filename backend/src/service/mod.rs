@@ -17,6 +17,8 @@ pub mod imaging;
 pub mod local_book;
 pub mod local_sync;
 pub mod login;
+pub mod rss;
+pub mod rss_import;
 pub mod schedule;
 pub mod search;
 pub mod tts;

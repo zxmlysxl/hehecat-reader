@@ -7,6 +7,7 @@ pub mod books;
 pub mod features;
 pub mod files;
 pub mod router;
+pub mod rss;
 pub mod search;
 pub mod sources;
 pub mod sse;

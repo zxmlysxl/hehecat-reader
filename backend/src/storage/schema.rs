@@ -1,11 +1,27 @@
 //! 纯净 SQLite Schema 与高频索引初始化（无历史兼容迁移补丁）
 
 use anyhow::Result;
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 
 /// 建表与索引（幂等 `CREATE TABLE/INDEX IF NOT EXISTS`），并尝试初始化 FTS5 `trigram` 索引。
 /// 返回 `true` 表示当前 SQLite 运行环境已就绪 FTS5 `trigram` 倒排索引。
 pub(crate) async fn init_schema(pool: &SqlitePool) -> Result<bool> {
+    // 存量库兼容：v1 rss_sources 只有 rss_source_url 等旧列，缺新规则列。
+    // 先改名让下面的 CREATE TABLE IF NOT EXISTS 重建新表，再搬运旧行。
+    let legacy_rss_cols: Vec<String> = sqlx::query("PRAGMA table_info(rss_sources)")
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| r.try_get::<String, _>("name").ok())
+        .collect();
+    let legacy_rss = legacy_rss_cols.iter().any(|c| c == "rss_source_url");
+    if legacy_rss {
+        sqlx::query("ALTER TABLE rss_sources RENAME TO rss_sources_legacy_v1")
+            .execute(pool)
+            .await?;
+        tracing::info!("rss_sources 旧表结构已改名，准备重建");
+    }
     const STATEMENTS: &[&str] = &[
         // ---------------- 用户与系统配置 ----------------
         r#"
@@ -322,6 +338,35 @@ pub(crate) async fn init_schema(pool: &SqlitePool) -> Result<bool> {
         );
         "#,
         r#"
+        CREATE TABLE IF NOT EXISTS rss_sources (
+            user_namespace TEXT NOT NULL,
+            source_url TEXT NOT NULL,
+            source_name TEXT NOT NULL DEFAULT '',
+            source_group TEXT,
+            source_icon TEXT,
+            source_comment TEXT,
+            enabled INTEGER DEFAULT 1,
+            custom_order INTEGER DEFAULT 0,
+            enable_js INTEGER DEFAULT 0,
+            load_with_base_url INTEGER DEFAULT 1,
+            header TEXT,
+            rule_articles TEXT,
+            rule_next_page TEXT,
+            rule_title TEXT,
+            rule_link TEXT,
+            rule_description TEXT,
+            rule_content TEXT,
+            rule_pub_date TEXT,
+            rule_image TEXT,
+            sort_url TEXT,
+            single_url TEXT,
+            article_style INTEGER DEFAULT 0,
+            last_update_time INTEGER DEFAULT 0,
+            updated_at INTEGER DEFAULT 0,
+            PRIMARY KEY (user_namespace, source_url)
+        );
+        "#,
+        r#"
         CREATE TABLE IF NOT EXISTS txt_toc_rules (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL DEFAULT '',
@@ -353,6 +398,19 @@ pub(crate) async fn init_schema(pool: &SqlitePool) -> Result<bool> {
 
     for stmt in STATEMENTS {
         sqlx::query(stmt).execute(pool).await?;
+    }
+    if legacy_rss {
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO rss_sources (user_namespace, source_url, source_name, source_group, enabled) \
+             SELECT user_namespace, rss_source_url, COALESCE(rss_source_name,''), rss_source_group, COALESCE(enabled,1) \
+             FROM rss_sources_legacy_v1 WHERE rss_source_url IS NOT NULL AND rss_source_url <> ''",
+        )
+        .execute(pool)
+        .await;
+        let _ = sqlx::query("DROP TABLE IF EXISTS rss_sources_legacy_v1")
+            .execute(pool)
+            .await;
+        tracing::info!("rss_sources 旧表迁移完成");
     }
     // 存量库兼容：旧 book_groups 表无 password 列时，一次性补齐（分组密码功能）。
     // 列已存在时 ALTER 报错，静默忽略即可。

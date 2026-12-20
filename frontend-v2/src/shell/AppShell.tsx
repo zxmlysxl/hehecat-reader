@@ -8,6 +8,7 @@ import {
   PanelLeft,
   PanelLeftClose,
   PanelLeftOpen,
+  Rss,
   Search,
   Settings2,
   Shield,
@@ -72,6 +73,13 @@ const PRIMARY_NAV: readonly NavItem[] = [
     match: (p) => p === "/studio/sources" || p.startsWith("/studio/sources/"),
   },
   {
+    key: "rss",
+    label: "订阅",
+    to: "/rss",
+    icon: Rss,
+    match: (p) => p === "/rss" || p.startsWith("/rss/"),
+  },
+  {
     key: "me",
     label: "我的",
     to: "/me",
@@ -119,6 +127,7 @@ function resolveRouteMeta(pathname: string, search: string): { kicker: string; t
   if (pathname.startsWith("/studio/sources")) return { kicker: "源中心", title: "书源" };
   if (pathname.startsWith("/studio/workbench")) return { kicker: "源中心", title: "规则调试台" };
   if (pathname.startsWith("/studio/purify")) return { kicker: "偏好与数据", title: "正文净化" };
+  if (pathname.startsWith("/rss")) return { kicker: "订阅中心", title: "RSS 订阅" };
   if (pathname.startsWith("/me")) return { kicker: "我的数据", title: "我的" };
   if (pathname.startsWith("/settings")) {
     if (search.includes("tab=account")) return { kicker: "服务器管理", title: "账号与用户" };

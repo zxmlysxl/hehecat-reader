@@ -404,3 +404,58 @@ export interface RestoreReport {
   restored: RestoreCounts;
   skipped: RestoreCounts;
 }
+
+/* ---------------- RSS 订阅源（阅读3.0 RSS 源格式） ---------------- */
+
+export interface RssSource {
+  sourceUrl: string;
+  sourceName: string;
+  sourceGroup?: string | null;
+  sourceIcon?: string | null;
+  sourceComment?: string | null;
+  enabled: boolean;
+  customOrder: number;
+  enableJs: boolean;
+  loadWithBaseUrl: boolean;
+  header?: string | null;
+  ruleArticles?: string | null;
+  ruleNextPage?: string | null;
+  ruleTitle?: string | null;
+  ruleLink?: string | null;
+  ruleDescription?: string | null;
+  ruleContent?: string | null;
+  rulePubDate?: string | null;
+  ruleImage?: string | null;
+  sortUrl?: string | null;
+  singleUrl?: string | null;
+  articleStyle: number;
+  lastUpdateTime: number;
+  updatedAt: number;
+}
+
+export interface RssArticle {
+  title: string;
+  link: string;
+  image: string;
+  pubDate: string;
+  description: string;
+  content: string;
+  sourceUrl: string;
+  sourceName: string;
+}
+
+export interface RssAutoImportConfig {
+  listUrl: string;
+  lastId: number;
+  enabled: boolean;
+  scheduleType: 'daily' | 'weekly';
+  dailyTime: string;
+  weeklyDays: number[];
+  lastRunAt: number;
+  lastResult: string;
+  lastImportedCount: number;
+  taskState: string;
+  taskProgress: string;
+  running: boolean;
+  serverTime: number;
+}

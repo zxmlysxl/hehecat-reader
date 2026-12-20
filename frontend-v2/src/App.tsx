@@ -15,6 +15,7 @@ const WorkbenchPage = lazy(() => import("@/features/studio/WorkbenchPage"));
 const PurifyWorkspace = lazy(() => import("@/features/studio/PurifyWorkspace"));
 const SettingsPage = lazy(() => import("@/features/settings/SettingsPage"));
 const MePage = lazy(() => import("@/features/me/MePage"));
+const RssPage = lazy(() => import("@/features/rss/RssPage"));
 
 function PageLoader() {
   return (
@@ -48,6 +49,7 @@ export default function App() {
             <Route path="/discover" element={<DiscoverPage />} />
             <Route path="/explore" element={<ExplorePage />} />
             <Route path="/me" element={<MePage />} />
+            <Route path="/rss" element={<RssPage />} />
             <Route path="/studio" element={<StudioLayout />}>
               <Route index element={<Navigate to="/studio/sources" replace />} />
               <Route path="sources" element={<SourcesWorkspace />} />

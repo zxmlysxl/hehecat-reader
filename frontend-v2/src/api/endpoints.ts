@@ -28,6 +28,9 @@ import type {
   SourceCookie,
   SourceLoginResult,
   SourceStat,
+  RssArticle,
+  RssAutoImportConfig,
+  RssSource,
   SystemInfo,
   UserAdminItem,
   UserInfoPayload,
@@ -388,12 +391,35 @@ export const discoverApi = {
       body.all ? { all: 1 } : undefined,
     ),
   searchAlternativesStream: (
-    body: { url: string; bookSource: string },
+    body: { url: string; bookSource: string; includeDisabled?: boolean },
     callbacks: SseCallbacks<
       { lastIndex: number; data: SearchBook[] },
       { lastIndex: number; isEnd: boolean }
     >,
   ) => openSseStream("/reader3/searchBookSourceSSE", body, callbacks),
+};
+
+/* ---------- RSS 订阅源 ---------- */
+
+export const rssApi = {
+  list: () => apiGet<RssSource[]>("/reader3/getRssSources"),
+  save: (source: Partial<RssSource>) => apiPost<{ sourceUrl: string }>("/reader3/saveRssSource", { source }),
+  remove: (sourceUrl: string) => apiPost<{ deleted: number }>("/reader3/deleteRssSource", { sourceUrl }),
+  importSources: (sources: RssSource[]) =>
+    apiPost<{ inserted: number; updated: number; total: number }>("/reader3/importRssSources", { sources }),
+  importRemote: (url: string) =>
+    apiPost<{ inserted: number; updated: number; total: number }>("/reader3/saveFromRemoteRssSource", { url }),
+  articles: (sourceUrl: string) => apiPost<RssArticle[]>("/reader3/getRssArticles", { sourceUrl }),
+  articleContent: (payload: { sourceUrl: string; link?: string; title?: string; description?: string; content?: string }) =>
+    apiPost<{ content: string }>("/reader3/getRssArticleContent", payload),
+};
+
+export const rssAutoImportApi = {
+  status: () => apiPost<RssAutoImportConfig>("/reader3/rssAutoImportPreview", {}),
+  saveConfig: (body: Partial<RssAutoImportConfig>) =>
+    apiPost<RssAutoImportConfig>("/reader3/rssAutoImportConfig", body),
+  run: (forceFullScan = false) =>
+    apiPost<{ started: boolean; running: boolean; message: string }>("/reader3/rssAutoImportRun", { forceFullScan }),
 };
 
 /* ---------- Purify, Cache, Dict, Fonts, TTS & WebDAV ---------- */

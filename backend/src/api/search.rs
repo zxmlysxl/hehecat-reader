@@ -311,19 +311,32 @@ pub async fn search_book_source_sse(
     }
 
     let current = book_source_param.trim();
+    // 全源重搜覆盖范围：默认只搜启用源；includeDisabled=1 时把「有搜索规则但被禁用」的源
+    // 也纳入（源仓库合集里大量源默认 enabled=false，老板期望 2000+ 源全覆盖）。
+    let include_disabled = matches!(
+        param_of(&params, body_json.as_ref(), "includeDisabled").as_str(),
+        "1" | "true"
+    )
+        || body_json
+            .as_ref()
+            .and_then(|v| v.get("includeDisabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
     let sources: Vec<crate::model::BookSource> =
         match state.storage.get_book_sources(&namespace).await {
             Ok(s) => s
                 .into_iter()
                 .filter(|s| {
-                    s.enabled
-                        && s.search_url.is_some()
+                    (s.enabled || include_disabled)
+                        && s.search_url.as_deref().map(|u| !u.trim().is_empty()).unwrap_or(false)
                         && s.book_source_url != current
                         && s.book_source_name != current
                 })
                 .collect(),
             Err(_) => return sse::sse_error(ReturnData::err("系统错误")),
         };
+    let total_sources = sources.len();
+    tracing::info!("换源全源重搜：命名空间={namespace} 待搜源数={total_sources} 含禁用源={include_disabled}");
 
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     let ns = namespace.clone();
@@ -460,7 +473,7 @@ pub async fn search_book_source_sse(
             let _ = tx
                 .send(sse::named_event(
                     "end",
-                    &json!({ "lastIndex": last, "isEnd": true }),
+                    &json!({ "lastIndex": last, "isEnd": true, "total": total_sources }),
                 ))
                 .await;
         },

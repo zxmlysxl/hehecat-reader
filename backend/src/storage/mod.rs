@@ -3,6 +3,7 @@
 mod books;
 mod cache;
 mod misc;
+mod rss;
 mod schema;
 mod sources;
 mod users;

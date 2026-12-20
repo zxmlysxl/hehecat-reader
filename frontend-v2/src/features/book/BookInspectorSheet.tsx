@@ -687,6 +687,7 @@ export function BookInspectorSheet({
   const [streamCandidates, setStreamCandidates] = React.useState<SearchBook[]>([]);
   const [searchingSources, setSearchingSources] = React.useState(false);
   const [searchedSourceCount, setSearchedSourceCount] = React.useState(0);
+  const [totalSourceCount, setTotalSourceCount] = React.useState(0);
   const [switchingUrl, setSwitchingUrl] = React.useState<string | null>(null);
   const [sourceTimings, setSourceTimings] = React.useState<Record<string, number>>({});
   const [sourceSort, setSourceSort] = React.useState<SourceSort>("smart");
@@ -771,13 +772,15 @@ export function BookInspectorSheet({
 
     if (effectiveOrigin) {
       sourceStreamStopRef.current = discoverApi.searchAlternativesStream(
-        { url: effectiveBookUrl, bookSource: effectiveOrigin },
+        { url: effectiveBookUrl, bookSource: effectiveOrigin, includeDisabled: true },
         {
           onData: (frame) => {
             setSearchedSourceCount((c) => c + 1);
             mergeIncoming(frame.data ?? []);
           },
-          onEnd: () => {
+          onEnd: (payload) => {
+            const total = (payload as { total?: number } | undefined)?.total ?? 0;
+            if (total > 0) setTotalSourceCount(total);
             finishSourceSearch();
           },
           onError: (err) => {
@@ -1890,7 +1893,7 @@ export function BookInspectorSheet({
                           <span className="absolute inline-flex size-full animate-ping rounded-full bg-accent opacity-75" />
                           <span className="relative inline-flex size-2 rounded-full bg-accent" />
                         </span>
-                        已探 {searchedSourceCount} 源
+                        已探 {searchedSourceCount} 源{totalSourceCount > 0 ? ` / 共 ${totalSourceCount}` : ""}
                       </span>
                     ) : null}
                   </div>
