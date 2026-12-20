@@ -848,6 +848,11 @@ export default function ExplorePage() {
                                       />
                                     ) : null}
                                   </div>
+                                  {entry.source.bookSourceGroup ? (
+                                    <p className="truncate text-[11px] text-ink-muted">
+                                      {entry.source.bookSourceGroup}
+                                    </p>
+                                  ) : null}
                                 </div>
                                 <div className="flex shrink-0 items-center gap-1.5">
                                   <span className="text-[11px] text-ink-muted tabular-nums">
@@ -863,6 +868,12 @@ export default function ExplorePage() {
                     </div>
                   )}
                 </Popover>
+
+                {activeSource.bookSourceGroup ? (
+                  <span className="hidden rounded-full bg-subtle px-2.5 py-1 text-[11px] text-ink-muted md:inline-flex">
+                    {activeSource.bookSourceGroup}
+                  </span>
+                ) : null}
               </div>
 
               {/* Transparent Health Stats (desktop) & Quiet Inline Actions (mobile + desktop) */}
@@ -1231,7 +1242,7 @@ export default function ExplorePage() {
               <div
                 aria-busy={booksFetching || manualRefreshing}
                 className={cn(
-                  "grid grid-cols-1 transition-opacity duration-300 md:grid-cols-2 md:gap-x-8",
+                  "divide-y divide-line/70 transition-opacity duration-300 md:grid md:grid-cols-2 md:gap-4 md:divide-y-0",
                   booksPlaceholder
                     ? "pointer-events-none opacity-45 select-none"
                     : booksFetching || manualRefreshing
@@ -1255,7 +1266,7 @@ export default function ExplorePage() {
                       key={key}
                       type="button"
                       onClick={() => openBook(book)}
-                      className="group flex w-full cursor-pointer items-start gap-3.5 border-b border-line/50 py-4 text-left outline-none transition-colors hover:bg-subtle/35 active:bg-subtle/45 focus-visible:ring-2 focus-visible:ring-accent/55 md:px-2"
+                      className="group flex w-full cursor-pointer items-start gap-3.5 py-4 text-left outline-none transition-colors active:bg-subtle/35 focus-visible:ring-2 focus-visible:ring-accent/55 md:rounded-2xl md:border md:border-line md:bg-elevated/85 md:p-4 md:shadow-[var(--shadow-sm)] md:hover:border-line-strong md:hover:bg-elevated"
                     >
                       <BookCover
                         src={book.coverUrl}
@@ -1450,7 +1461,7 @@ function ExploreGridSkeleton({
               delay: reduced ? 0 : Math.min(i, 7) * 0.03,
               ease: EASE_OUT_QUINT,
             }}
-            className="flex gap-3.5 py-4"
+            className="flex gap-3.5 py-4 md:rounded-2xl md:border md:border-line md:bg-elevated/65 md:p-4"
           >
             <div className="aspect-3/4 w-[70px] shrink-0 animate-pulse rounded bg-subtle sm:w-[78px]" />
             <div className="flex-1 space-y-2 py-0.5">

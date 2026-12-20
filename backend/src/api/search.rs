@@ -212,7 +212,7 @@ pub async fn explore_book(
     };
     match explore_res {
         Ok(books) => {
-            crate::service::health::clear_source_invalid(&namespace, &source.book_source_url);
+            crate::service::health::clear_source_invalid(&namespace, &source.book_source_url).await;
             let _ = state
                 .storage
                 .record_path_outcome(
@@ -343,7 +343,13 @@ pub async fn search_book_source_sse(
                     .await;
                 return;
             }
-            let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(24));
+            // 全源换源并发：默认 64（原先硬编码 24，几千个源要跑几小时）
+            let sw_concurrency: usize = std::env::var("READER_SWITCH_SEARCH_CONCURRENCY")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(64)
+                .clamp(1, 256);
+            let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(sw_concurrency));
             let mut tasks = futures::stream::FuturesUnordered::new();
             for (i, source) in sources.into_iter().enumerate() {
                 let sem = semaphore.clone();
@@ -353,11 +359,23 @@ pub async fn search_book_source_sse(
                 tasks.push(Box::pin(async move {
                     let _permit = sem.acquire().await;
                     let t0 = Instant::now();
+                    // 换源是"能搜到就收录"的场景，单源超时 8s 足够；
+                    // 15s 会让慢源拖死整批（4000 源 × 24 并发 ≈ 小时级）
+                    let sw_timeout: u64 = std::env::var("READER_SWITCH_SEARCH_TIMEOUT")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(8)
+                        .clamp(3, 30);
                     let res = crate::service::search::search_one_source(
-                        &storage, &ns, &source, &key, 1, 15,
+                        &storage, &ns, &source, &key, 1, sw_timeout,
                     )
                     .await;
                     let lat = t0.elapsed().as_millis() as i64;
+                    // 把真实单源测速写进每条命中，前端据此显示「测速」而不是累计耗时
+                    let mut books = res.as_ref().map(|v| v.clone()).unwrap_or_default();
+                    for b in books.iter_mut() {
+                        b.latency_ms = Some(lat);
+                    }
                     let (outcome, intro_hits, intro_count) = match &res {
                         Ok(books) => (
                             crate::storage::SearchOutcome::Ok,
@@ -387,26 +405,25 @@ pub async fn search_book_source_sse(
                             )
                             .await;
                     }));
-                    (i as i64, res.unwrap_or_default())
+                    (i as i64, books)
                 }));
             }
 
             let mut last = -1i64;
             let mut seen = HashSet::new();
-            let mut discovered: Vec<crate::service::search::SearchBook> = Vec::new();
+            let mut collected: Vec<crate::service::search::SearchBook> = Vec::new();
             let ql = key.to_lowercase();
             // 换源持久化：除按候选自身 name_author 分 key（persist_search_candidates）外，
             // 还要把所有本次流式找到的候选写回“当前书”的 key 行，
             // 让 getAvailableBookSource（重进换源界面）能读到完整候选，而不是只有精确匹配 key 的那部分。
             let book_key = book_persist_key;
+            // 关键：客户端断开（关面板/切页/curl 读完）不能直接 return，
+            // 否则下面的持久化永远执行不到。用 break 标记后收尾。
             loop {
                 let next = tokio::select! {
                     _ = tx.closed() => {
-                        if !discovered.is_empty() {
-                            persist_search_candidates(&storage, &ns, &discovered).await;
-                            persist_alternatives_for_book(&storage, &ns, &book_key, &discovered).await;
-                        }
-                        return;
+                        tracing::info!("换源 SSE 客户端提前断开，继续收尾持久化 ns={ns} key={key}");
+                        break;
                     }
                     item = tasks.next() => item,
                 };
@@ -422,19 +439,23 @@ pub async fn search_book_source_sse(
                     })
                     .filter(|b| seen.insert(b.origin.clone()))
                     .collect();
-                discovered.extend(matched.iter().cloned());
+                collected.extend(matched.iter().cloned());
                 let payload = json!({ "lastIndex": i, "data": matched });
                 if tx.send(sse::data_event(&payload)).await.is_err() {
-                    if !discovered.is_empty() {
-                        persist_search_candidates(&storage, &ns, &discovered).await;
-                        persist_alternatives_for_book(&storage, &ns, &book_key, &discovered).await;
-                    }
-                    return;
+                    // 发送失败 = 客户端已走，同样要收尾
+                    tracing::info!("换源 SSE 发送失败（客户端已断），继续收尾 ns={ns} key={key}");
+                    break;
                 }
             }
-            if !discovered.is_empty() {
-                persist_search_candidates(&storage, &ns, &discovered).await;
-                persist_alternatives_for_book(&storage, &ns, &book_key, &discovered).await;
+            // 持久化：与 getAvailableBookSource 共用同一张候选表，下次进入"换源"页直接可见
+            tracing::info!(
+                "换源 SSE 收尾 ns={} key={} collected={}",
+                ns, key, collected.len()
+            );
+            if !collected.is_empty() {
+                persist_search_candidates(&storage, &ns, &collected).await;
+                persist_alternatives_for_book(&storage, &ns, &book_key, &collected).await;
+                tracing::info!("换源 SSE 已写入候选表 ns={} 条数={}", ns, collected.len());
             }
             let _ = tx
                 .send(sse::named_event(
@@ -459,14 +480,22 @@ pub(crate) async fn persist_alternatives_for_book(
     if books.is_empty() || book_key.is_empty() {
         return;
     }
-    let entries: Vec<(String, Vec<crate::service::search::SearchBook>)> = vec![(
-        book_key.to_string(),
-        books.iter().take(200).cloned().collect(),
-    )];
-    if let Err(e) = storage.merge_book_candidates_batch(ns, &entries).await {
+    let fresh: Vec<crate::service::search::SearchBook> = books.iter().take(200).cloned().collect();
+    let old = storage
+        .get_book_candidates(ns, book_key)
+        .await
+        .unwrap_or_default();
+    let mut merged = fresh;
+    for o in old {
+        if !merged.iter().any(|n| n.origin == o.origin) {
+            merged.push(o);
+        }
+    }
+    if let Err(e) = storage.save_book_candidates(ns, book_key, &merged).await {
         tracing::debug!("换源候选写入书 key 行失败（{book_key}）: {e}");
     }
 }
+
 
 /// GET/POST `/reader3/searchBookMultiSSE`：多书源流式搜索（统一走 `api::sse`）
 pub async fn search_book_multi_sse(
@@ -547,11 +576,26 @@ pub async fn search_book_multi_sse(
         .filter(|s| {
             s.enabled
                 && s.search_url.is_some()
-                && !crate::service::health::is_source_invalid(&namespace, &s.book_source_url)
         })
         .filter(|s| book_source_group_matches(&group, s.book_source_group.as_deref()))
         .filter(|s| single_source_url.is_empty() || s.book_source_url == single_source_url)
         .collect();
+    // 过滤失效源（异步检查）
+    let ns_clone = namespace.clone();
+    let valid_sources: Vec<crate::model::BookSource> = futures::stream::iter(sources.into_iter())
+        .filter_map(|s| {
+            let ns2 = ns_clone.clone();
+            async move {
+                if !crate::service::health::is_source_invalid(&ns2, &s.book_source_url).await {
+                    Some(s)
+                } else {
+                    None
+                }
+            }
+        })
+        .collect()
+        .await;
+    let mut sources = valid_sources;
     let stats_rows = state
         .storage
         .get_source_stats(&namespace)
@@ -686,6 +730,11 @@ pub async fn search_book_multi_sse(
                     )
                     .await;
                     let lat = t0.elapsed().as_millis() as i64;
+                    // 把真实单源测速写进每条命中，前端据此显示「测速」而不是累计耗时
+                    let mut books = res.as_ref().map(|v| v.clone()).unwrap_or_default();
+                    for b in books.iter_mut() {
+                        b.latency_ms = Some(lat);
+                    }
                     let (outcome, intro_hits, intro_count) = match &res {
                         Ok(books) => (
                             crate::storage::SearchOutcome::Ok,
@@ -716,12 +765,16 @@ pub async fn search_book_multi_sse(
                             )
                             .await;
                     }));
-                    let books = res.unwrap_or_default();
-                    let books = if exact {
-                        crate::service::search::filter_exact(books, &key)
+                    let base = res.unwrap_or_default();
+                    let mut filtered = if exact {
+                        crate::service::search::filter_exact(base, &key)
                     } else {
-                        books
+                        base
                     };
+                    for b in filtered.iter_mut() {
+                        b.latency_ms = Some(lat);
+                    }
+                    let books = filtered;
                     let mut unique = Vec::with_capacity(books.len());
                     let mut local_seen = HashSet::new();
                     for b in books {
@@ -905,23 +958,23 @@ async fn record_unfinished_timeouts(
     done: &HashSet<usize>,
     waited_ms: i64,
 ) -> usize {
-    let mut batch: Vec<(&str, crate::storage::SearchOutcome, i64, i64, i64)> = Vec::new();
+    let mut n = 0usize;
     for &idx in dispatched {
         if done.contains(&idx) {
             continue;
         }
         let Some(url) = urls.get(idx) else { continue };
-        batch.push((
-            url.as_str(),
-            crate::storage::SearchOutcome::Timeout,
-            waited_ms,
-            0,
-            0,
-        ));
-    }
-    let n = batch.len();
-    if !batch.is_empty() {
-        let _ = storage.record_search_outcomes_batch(ns, &batch).await;
+        let _ = storage
+            .record_search_outcome_state(
+                ns,
+                url,
+                crate::storage::SearchOutcome::Timeout,
+                waited_ms,
+                0,
+                0,
+            )
+            .await;
+        n += 1;
     }
     n
 }

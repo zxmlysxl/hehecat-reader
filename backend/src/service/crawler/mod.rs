@@ -15,13 +15,15 @@ mod tests;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 
-#[cfg(test)]
-pub(crate) use client::{client_cache_key, insert_capped, ClientCacheKeyInputs};
+#[allow(unused_imports)]
+pub(crate) use client::{
+    client_cache_key, insert_capped, shared_direct_client, ClientCacheKeyInputs,
+};
 pub use client::{
     decode_bytes, fetch, fetch_get, fetch_image, http_client_builder, is_timeout_error,
     shared_http_client, shared_no_redirect_client, FetchResponse,
 };
-#[cfg(test)]
+#[allow(unused_imports)]
 pub(crate) use cookies::cookie_subdomain;
 pub use cookies::{
     base_url_of, clear_cookie_storage, cookie_for, login_header_for, merge_fs_cookies,

@@ -1,4 +1,4 @@
-import { apiGet, apiPost, buildUrl, openSseStream, type SseCallbacks } from "./client";
+import { apiGet, apiPost, openSseStream, type SseCallbacks } from "./client";
 import type {
   Book,
   BookChapter,
@@ -10,6 +10,7 @@ import type {
   Bookmark,
   BookSource,
   BookSourceLite,
+  PagedBookSources,
   CacheInfo,
   CacheProgress,
   CustomFont,
@@ -69,6 +70,76 @@ export const usersApi = {
     apiPost<null>("/reader3/resetUserPassword", { username, password }),
   clearInactive: (inactiveDay: number) =>
     apiPost<{ deleted: string[]; count: number }>("/reader3/clearInactiveUsers", { inactiveDay }),
+};
+
+export interface AutoImportConfig {
+  enabled: boolean;
+  scheduleType: 'daily' | 'weekly';
+  dailyTime: string;
+  weeklyDays: number[];
+  autoDeleteInvalid: boolean;
+  listUrl: string;
+  lastId: number;
+  lastRunAt: number;
+  lastResult: string;
+  lastImportedCount: number;
+}
+
+export interface AutoImportRunResult {
+  scanned: number;
+  importedEntries: number;
+  importedSources: number;
+  lastId: number;
+  deletedInvalid: number;
+  details: string[];
+}
+
+export interface AutoImportStatus {
+  listUrl: string;
+  lastId: number;
+  enabled: boolean;
+  scheduleType: 'daily' | 'weekly';
+  dailyTime: string;
+  weeklyDays: number[];
+  autoDeleteInvalid: boolean;
+  lastRunAt: number;
+  lastResult: string;
+  lastImportedCount: number;
+  /** 后台任务状态：'' | 'running' | 'done' | 'error' */
+  taskState: string;
+  taskProgress: string;
+  running: boolean;
+  serverTime: number;
+}
+
+export const autoImportApi = {
+  /** 轻量读取配置，不扫网络，立即返回 */
+  status: () => apiPost<AutoImportStatus>("/reader3/autoImportPreview", {}),
+  /** 扫描待导入条目（走网络，异步调用不阻塞 UI） */
+  scan: () => apiPost<{ pendingCount: number; ids: number[] }>("/reader3/autoImportScan", {}),
+  saveConfig: (body: {
+    enabled?: boolean;
+    scheduleType?: 'daily' | 'weekly';
+    dailyTime?: string;
+    weeklyDays?: number[];
+    autoDeleteInvalid?: boolean;
+    listUrl?: string;
+  }) => apiPost<AutoImportConfig>("/reader3/autoImportConfig", body),
+  /** 启动后台导入，立即返回；进度轮询 status() */
+  run: (forceFullScan = false) =>
+    apiPost<{ started: boolean; running: boolean; message: string }>(
+      "/reader3/autoImportRun",
+      { forceFullScan },
+      { timeoutMs: 30_000 },
+    ),
+};
+
+/* ---------- User config (reading prefs, persisted server-side) ---------- */
+
+export const userConfigApi = {
+  get: () => apiGet<Record<string, unknown>>("/reader3/userConfig"),
+  save: (body: Record<string, unknown>) =>
+    apiPost<{ ok: boolean }>("/reader3/saveUserConfig", body),
 };
 
 /* ---------- Bookshelf, Reading, Groups, Bookmarks & Local Import ---------- */
@@ -156,10 +227,8 @@ export const booksApi = {
 
   // Groups
   getGroups: () => apiGet<BookGroupWithCount[]>("/reader3/getBookGroups"),
-  saveGroup: (group: Partial<BookGroup> & { name: string; isPrivate?: boolean; password?: string | null }) =>
+  saveGroup: (group: Partial<BookGroup> & { name: string; password?: string | null }) =>
     apiPost<BookGroup>("/reader3/saveBookGroup", group as unknown as Record<string, unknown>),
-  exportBookUrl: (bookUrl: string, format: "txt" | "epub") =>
-    buildUrl("/reader3/exportBook", { url: bookUrl, format }, true),
   deleteGroup: (id: number) => apiPost<string>("/reader3/deleteBookGroup", { id }),
   setBookGroup: (bookUrl: string, groupId: number) =>
     apiPost<null>("/reader3/saveBookGroupId", { bookUrl, groupId }),
@@ -180,10 +249,10 @@ export const booksApi = {
     apiPost<{ count: number }>("/reader3/deleteBookmarks", { bookUrl, ids }),
 
   // Local TXT / EPUB Import
-  previewLocalBook: (file: File) => {
+  previewLocalBook: (file: File, timeoutMs?: number) => {
     const form = new FormData();
     form.append("file", file);
-    return apiPost<ImportBookPreview>("/reader3/importBookPreview", form, { timeoutMs: 120_000 });
+    return apiPost<ImportBookPreview>("/reader3/importBookPreview", form, { timeoutMs: timeoutMs ?? 120_000 });
   },
   uploadLocalBook: (file: File) => {
     const form = new FormData();
@@ -197,6 +266,12 @@ export const booksApi = {
 export const sourcesApi = {
   list: () => apiGet<BookSource[]>("/reader3/getBookSources"),
   listLite: () => apiGet<BookSourceLite[]>("/reader3/getBookSources", { simple: 1 }),
+  listPaged: (page: number, pageSize: number) =>
+    apiGet<PagedBookSources>("/reader3/getBookSources", {
+      paged: 1,
+      page,
+      pageSize,
+    }),
   get: (bookSourceUrl: string) =>
     apiPost<BookSource>("/reader3/getBookSource", { bookSourceUrl }),
   save: (source: Partial<BookSource> & { bookSourceUrl: string }) =>
@@ -214,6 +289,17 @@ export const sourcesApi = {
     ),
   stats: () => apiGet<SourceStat[]>("/reader3/getSourceStats"),
   invalids: () => apiGet<InvalidBookSource[]>("/reader3/getInvalidBookSources"),
+  /** 流式检测全部启用书源可用性：onData 逐源回传 {total,checked,invalid,source} */
+  checkSourcesStream: (
+    callbacks: SseCallbacks<
+      { total: number; checked: number; invalid: number; source?: {
+        bookSourceUrl: string; bookSourceName: string; ok: boolean; reason: string;
+      } },
+      { total: number; checked: number; invalid: number; isEnd: boolean }
+    >,
+  ) => openSseStream("/reader3/checkBookSourcesSSE", {}, callbacks),
+  /** 删除全部已标记失效的书源 */
+  deleteInvalid: () => apiPost<{ deleted: number }>("/reader3/deleteInvalidBookSources", {}),
   availableForBook: (url: string, refresh = 0) =>
     apiPost<SearchBook[]>("/reader3/getAvailableBookSource", { url, refresh }),
   previewRemote: (url: string) =>
@@ -375,112 +461,4 @@ export const featuresApi = {
     apiPost<string>("/reader3/file/delete", { home, path }),
   deleteFiles: (paths: string[], home = "__WEBDAV__") =>
     apiPost<{ deleted: number; failed: number }>("/reader3/file/deleteMulti", { home, paths }),
-
-  // Paragraph Comments (fq-api compatible)
-  getParagraphCommentStats: (chapterUrl: string, signal?: AbortSignal) =>
-    apiGet<ParagraphCommentStats>("/reader3/paragraphComments/stats", { chapterUrl }, { signal }),
-  getParagraphComments: (
-    params: {
-      chapterUrl: string;
-      paraIndex: number;
-      count?: number;
-      cursor?: string;
-      sort?: number;
-      itemVersion?: string;
-    },
-    signal?: AbortSignal,
-  ) =>
-    apiGet<ParagraphCommentListResponse>(
-      "/reader3/paragraphComments/list",
-      {
-        chapterUrl: params.chapterUrl,
-        paraIndex: params.paraIndex,
-        count: params.count ?? 20,
-        cursor: params.cursor ?? "",
-        sort: params.sort ?? 0,
-        itemVersion: params.itemVersion ?? "",
-      },
-      { signal },
-    ),
-  getParagraphCommentReplies: (
-    params: {
-      chapterUrl: string;
-      commentId: string;
-      count?: number;
-      cursor?: string;
-    },
-    signal?: AbortSignal,
-  ) =>
-    apiGet<ParagraphCommentRepliesResponse>(
-      "/reader3/paragraphComments/replies",
-      {
-        chapterUrl: params.chapterUrl,
-        commentId: params.commentId,
-        count: params.count ?? 20,
-        cursor: params.cursor ?? "",
-      },
-      { signal },
-    ),
 };
-
-export interface ParagraphCommentBucket {
-  para_index: number;
-  count: number;
-  user_count?: number;
-  is_author_comment?: boolean;
-  comment_ids?: string[];
-  bubble_data?: Record<string, number>;
-}
-
-export interface ParagraphCommentStats {
-  supported?: boolean;
-  book_id?: string;
-  item_id?: string;
-  item_version?: string;
-  total: number;
-  paragraph_count: number;
-  paragraphs: ParagraphCommentBucket[];
-}
-
-export interface ParagraphCommentImage {
-  url: string;
-  width?: number;
-  height?: number;
-}
-
-export interface ParagraphCommentItem {
-  comment_id?: string;
-  reply_id?: string;
-  user_id?: string;
-  user_name?: string;
-  avatar?: string;
-  text?: string;
-  images?: ParagraphCommentImage[];
-  create_time?: number;
-  digg_count?: number;
-  reply_count?: number;
-  is_author?: boolean;
-  is_vip?: boolean;
-  titles?: string[];
-  reply_to_user_name?: string;
-  para_index?: number;
-  para_src_content?: string;
-}
-
-export interface ParagraphCommentListResponse {
-  book_id?: string;
-  item_id?: string;
-  para_index: number;
-  comments: ParagraphCommentItem[];
-  cursor: string;
-  has_more: boolean;
-  total: number;
-}
-
-export interface ParagraphCommentRepliesResponse {
-  comment_id: string;
-  replies: ParagraphCommentItem[];
-  cursor: string;
-  has_more: boolean;
-  total: number;
-}

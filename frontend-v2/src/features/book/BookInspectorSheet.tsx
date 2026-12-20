@@ -209,20 +209,38 @@ export function BookInspectorSheet({
   const bookRef = React.useRef(book);
   bookRef.current = book;
 
+  // 统一标识一本书：bookUrl 可能被多个书源共用一个空参数模板 URL
+  // （如 novel.html5.qq.com/qbread/api/novel/bookInfo?resourceId=），
+  // 只靠 bookUrl 做依赖会导致切换卡片时面板不刷新、一直显示上一次那本书。
+  const bookIdentity = React.useMemo(
+    () =>
+      [
+        book?.bookUrl ?? "",
+        book?.name ?? "",
+        book?.author ?? "",
+        book?.origin ?? "",
+      ].join("\u0001"),
+    [book?.bookUrl, book?.name, book?.author, book?.origin],
+  );
+
   // Sync incoming book & initialTab when sheet opens or target changes
   React.useEffect(() => {
     if (open && bookRef.current) {
       setActiveBook(bookRef.current);
       setTab(initialTab);
     }
-  }, [open, book?.bookUrl, initialTab]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, bookIdentity, initialTab]);
 
-  // Share shelf & groups cache with LibraryPage / CommandPalette
+  // Share shelf & groups cache with LibraryPage / CommandPalette.
+  // staleTime 0 + refetch on open：面板每次打开都取最新书架，避免用旧快照
+  // 误判"已在书房"（曾导致搜索结果的移出操作作用到别的书）。
   const { data: shelf = [] } = useQuery({
     queryKey: ["shelf"],
     queryFn: () => booksApi.getShelf(),
     enabled: open,
-    staleTime: 30_000,
+    staleTime: 0,
+    refetchOnMount: "always",
   });
 
   const { data: groups = [] } = useQuery({
@@ -232,18 +250,20 @@ export function BookInspectorSheet({
     staleTime: 60_000,
   });
 
+  // 判定"已在书房"必须 URL + 书名都匹配：
+  // 很多书源共用带空参数的模板 bookUrl（如 .../bookInfo?resourceId=），
+  // 只比 URL 会把所有来自该源的书都认成同一本。
+  // URL + 书名双校验：共享空模板 URL（.../bookInfo?resourceId=）会让所有书
+  // 命中同一条书架记录，必须用书名排除。
   const shelfMatch = React.useMemo(() => {
-    if (!activeBook) return undefined;
-    const byUrl = shelf.find((b) => b.bookUrl === activeBook.bookUrl);
-    if (byUrl) return byUrl;
-    if (activeBook.name) {
-      return shelf.find(
-        (b) =>
-          b.name === activeBook.name &&
-          (!activeBook.author || !b.author || b.author === activeBook.author),
-      );
-    }
-    return undefined;
+    const url = activeBook?.bookUrl;
+    if (!url) return undefined;
+    const candidates = shelf.filter((b) => b.bookUrl === url);
+    if (candidates.length === 0) return undefined;
+    const norm = (v?: string | null) => (v ?? "").replace(/\s+/g, "").toLowerCase();
+    const myName = norm(activeBook?.name);
+    if (!myName) return candidates.length === 1 ? candidates[0] : undefined;
+    return candidates.find((b) => norm(b.name) === myName);
   }, [shelf, activeBook]);
 
   const onShelf = Boolean(shelfMatch);
@@ -486,68 +506,6 @@ export function BookInspectorSheet({
     }
   };
 
-  const [exportingFormat, setExportingFormat] = React.useState<"txt" | "epub" | null>(null);
-  const exportAbortRef = React.useRef<AbortController | null>(null);
-
-  React.useEffect(() => {
-    if (!open) {
-      exportAbortRef.current?.abort();
-      exportAbortRef.current = null;
-      setExportingFormat(null);
-    }
-  }, [open, effectiveBookUrl]);
-
-  const handleCancelExport = () => {
-    exportAbortRef.current?.abort();
-    exportAbortRef.current = null;
-    setExportingFormat(null);
-    notify.info("已取消导出");
-  };
-
-  const handleExportBook = async (format: "txt" | "epub") => {
-    if (!shelfMatch || exportingFormat) return;
-    const controller = new AbortController();
-    exportAbortRef.current = controller;
-    setExportingFormat(format);
-    try {
-      const url = booksApi.exportBookUrl(shelfMatch.bookUrl, format);
-      const res = await fetch(url, {
-        method: "GET",
-        credentials: "include",
-        signal: controller.signal,
-      });
-      const ct = res.headers.get("content-type") ?? "";
-      if (!res.ok || ct.includes("application/json")) {
-        let msg = `导出 ${format.toUpperCase()} 失败`;
-        try {
-          const data = (await res.json()) as { errorMsg?: string };
-          if (data?.errorMsg) msg = data.errorMsg;
-        } catch {
-          // ignore non-json error body
-        }
-        throw new Error(msg);
-      }
-      const blob = await res.blob();
-      const dlUrl = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = dlUrl;
-      a.download = `${displayName || "book"}.${format}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(dlUrl), 10_000);
-      notify.success(`已导出《${displayName}》.${format}`);
-    } catch (err) {
-      if ((err as { name?: string })?.name === "AbortError") return;
-      notify.error(err instanceof Error ? err.message : `导出 ${format.toUpperCase()} 失败`);
-    } finally {
-      if (exportAbortRef.current === controller) {
-        exportAbortRef.current = null;
-        setExportingFormat(null);
-      }
-    }
-  };
-
   const handleDeleteCache = async () => {
     if (!shelfMatch) return;
     setClearingCache(true);
@@ -770,6 +728,13 @@ export function BookInspectorSheet({
     retry: false,
   });
 
+  /** 全源重搜结束后刷新候选缓存（后端此时已把结果落库） */
+  const finishSourceSearch = React.useCallback(() => {
+    setSearchingSources(false);
+    // 后端在流结束时持久化候选源；这里取最新列表，退出再进也不会回退到旧数量
+    void queryClient.invalidateQueries({ queryKey: ["available-sources"] });
+  }, [queryClient]);
+
   const startAlternativeStream = React.useCallback(() => {
     if (!effectiveBookUrl || local) return;
     stopSourceStream();
@@ -813,7 +778,7 @@ export function BookInspectorSheet({
             mergeIncoming(frame.data ?? []);
           },
           onEnd: () => {
-            setSearchingSources(false);
+            finishSourceSearch();
           },
           onError: (err) => {
             // Fallback for preview books if bookSourceStream fails: search by exact title
@@ -828,18 +793,18 @@ export function BookInspectorSheet({
                     );
                     mergeIncoming(matching);
                   },
-                  onEnd: () => setSearchingSources(false),
-                  onError: () => setSearchingSources(false),
-                  onClose: () => setSearchingSources(false),
+                  onEnd: () => finishSourceSearch(),
+                  onError: () => finishSourceSearch(),
+                  onClose: () => finishSourceSearch(),
                 },
               );
             } else {
-              setSearchingSources(false);
+              finishSourceSearch();
               notify.error(err.message || "全源重搜失败");
             }
           },
           onClose: () => {
-            setSearchingSources(false);
+            finishSourceSearch();
           },
         },
       );
@@ -854,18 +819,18 @@ export function BookInspectorSheet({
             );
             mergeIncoming(matching);
           },
-          onEnd: () => setSearchingSources(false),
+          onEnd: () => finishSourceSearch(),
           onError: (err) => {
-            setSearchingSources(false);
+            finishSourceSearch();
             notify.error(err.message || "搜索候选书源失败");
           },
-          onClose: () => setSearchingSources(false),
+          onClose: () => finishSourceSearch(),
         },
       );
     } else {
       setSearchingSources(false);
     }
-  }, [effectiveBookUrl, effectiveOrigin, local, onShelf, displayName, stopSourceStream]);
+  }, [effectiveBookUrl, effectiveOrigin, local, onShelf, displayName, stopSourceStream, finishSourceSearch]);
 
   // Auto-discover alternatives for preview books when user switches to sources tab
   const autoTriggeredRef = React.useRef<string | null>(null);
@@ -918,9 +883,13 @@ export function BookInspectorSheet({
     const rows = allCandidates.map((cand, order) => {
       const origin = cand.origin || cand.bookSourceUrl || "";
       const key = candidateKey(cand);
+      // 优先后端回传的真实单源测速；sourceTimings 是"搜索开始至今的累计耗时"，不能当测速用
+      const fromServer = cand.latencyMs;
       const measured = sourceTimings[key];
       const historic = origin ? statLatencyMap.get(origin) : undefined;
-      const latencyMs = measured ?? historic;
+      const latencyMs =
+        fromServer !== undefined && fromServer !== null ? fromServer : (measured ?? historic);
+      const latencyIsReal = fromServer !== undefined && fromServer !== null;
       const latest = cleanChapterTitle(cand.latestChapterTitle);
       return {
         cand,
@@ -930,13 +899,17 @@ export function BookInspectorSheet({
         latest,
         chapterNo: extractChapterNo(latest),
         latencyMs,
-        latencySource: measured !== undefined ? ("live" as const) : historic ? ("history" as const) : null,
+        latencySource: latencyIsReal
+          ? ("live" as const)
+          : historic
+            ? ("history" as const)
+            : null,
         isCurrent:
           cand.bookUrl === effectiveBookUrl || (Boolean(origin) && origin === effectiveOrigin),
       };
     });
     const maxNo = rows.reduce((m, r) => Math.max(m, r.chapterNo), 0);
-    // 当前源不再置顶，保留在原有位置（避免换源时把测试过不好用的源又换回去），仅用醒目样式标示
+    // 当前源不再置顶：保留在原有位置（避免换源时把测试过不好用的源又换回去），仅用醒目样式标示
     const sorted = [...rows].sort((a, b) => {
       if (sourceSort === "latest") {
         if (b.chapterNo !== a.chapterNo) return b.chapterNo - a.chapterNo;
@@ -1564,7 +1537,7 @@ export function BookInspectorSheet({
                           transition={SPRING_SILK}
                         />
                       </div>
-                      <div className="flex items-center justify-between gap-2 text-xs text-ink-muted">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-ink-muted">
                         <span className="truncate">
                           {caching || cacheProgress
                             ? cacheProgress?.finished
@@ -1580,45 +1553,6 @@ export function BookInspectorSheet({
                             <span className="text-danger"> · 失败 {cacheProgress.failedCount}</span>
                           ) : null}
                         </span>
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {/* 导出本地电子书（仅在线文字书籍） */}
-                  {!local && shelfMatch && (shelfMatch.type ?? 0) === 0 ? (
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-2.5">
-                      <span className="text-xs text-ink-muted">
-                        {exportingFormat
-                          ? `正在打包 ${exportingFormat.toUpperCase()}（优先使用已缓存章节）…`
-                          : "导出电子书（离线备份 / KOReader）"}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        {exportingFormat ? (
-                          <Button size="xs" variant="danger" onClick={handleCancelExport}>
-                            <Square className="size-3 fill-current" />
-                            取消导出
-                          </Button>
-                        ) : (
-                          <>
-                            <Button
-                              size="xs"
-                              variant="secondary"
-                              disabled={caching}
-                              onClick={() => void handleExportBook("epub")}
-                            >
-                              <Download className="size-3" />
-                              导出 EPUB
-                            </Button>
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              disabled={caching}
-                              onClick={() => void handleExportBook("txt")}
-                            >
-                              导出 TXT
-                            </Button>
-                          </>
-                        )}
                       </div>
                     </div>
                   ) : null}
@@ -2104,7 +2038,7 @@ export function BookInspectorSheet({
                                 {cand.originName || candOrigin || "未知书源"}
                               </span>
                               {isCurrent ? (
-                                <span className="shrink-0 text-[10.5px] font-semibold text-accent rounded-full bg-accent-soft px-2 py-0.5 border border-accent/30">
+                                <span className="shrink-0 rounded-full border border-accent/30 bg-accent-soft px-2 py-0.5 text-[10.5px] font-semibold text-accent">
                                   当前源
                                 </span>
                               ) : null}

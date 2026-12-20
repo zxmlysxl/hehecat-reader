@@ -76,7 +76,7 @@ pub async fn save_book_group(
     if group.id > 0 && v.get("order").is_none() && v.get("orderNum").is_none() {
         return match state
             .storage
-            .update_book_group_meta(&namespace, group.id, &group.name, explicit_show)
+            .rename_book_group(&namespace, group.id, &group.name)
             .await
         {
             Ok(0) => Json(ReturnData::err("分组不存在")).into_response(),
@@ -90,7 +90,7 @@ pub async fn save_book_group(
                 ReturnData::ok_typed(saved.unwrap_or(group)).into_response()
             }
             Err(e) => {
-                tracing::error!("saveBookGroup 更新失败: {e}");
+                tracing::error!("saveBookGroup 重命名失败: {e}");
                 Json(ReturnData::err("保存失败")).into_response()
             }
         };

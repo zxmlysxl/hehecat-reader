@@ -20,7 +20,7 @@ use axum::routing::{get, post};
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::api::{assets, auth, books, features, files, search, sources};
+use crate::api::{assets, auth, auto_import, books, features, files, search, sources, user_config};
 use crate::storage::Storage;
 
 /// 统一 API 返回结构（`isSuccess` / `errorMsg` / `data`，camelCase；默认 `T = Value` 保持 100% 向后兼容）
@@ -206,6 +206,11 @@ pub fn router(config: crate::AppConfig, storage: Storage) -> axum::Router {
             "/reader3/resetUserPassword",
             post(auth::reset_user_password),
         )
+        .route("/reader3/userConfig", get(user_config::get_user_config))
+        .route(
+            "/reader3/saveUserConfig",
+            post(user_config::save_user_config),
+        )
         .route(
             "/reader3/clearInactiveUsers",
             post(auth::clear_inactive_users),
@@ -228,19 +233,6 @@ pub fn router(config: crate::AppConfig, storage: Storage) -> axum::Router {
             "/reader3/getBookContent",
             get(books::get_book_content).post(books::get_book_content),
         )
-        .route("/reader3/exportBook", get(books::export_book))
-        .route(
-            "/reader3/paragraphComments/stats",
-            get(features::paragraph_comment_stats),
-        )
-        .route(
-            "/reader3/paragraphComments/list",
-            get(features::paragraph_comment_list),
-        )
-        .route(
-            "/reader3/paragraphComments/replies",
-            get(features::paragraph_comment_replies),
-        )
         .route(
             "/reader3/setBookSource",
             get(books::set_book_source).post(books::set_book_source),
@@ -260,7 +252,10 @@ pub fn router(config: crate::AppConfig, storage: Storage) -> axum::Router {
             "/reader3/verifyGroupPassword",
             post(books::verify_group_password),
         )
-        .route("/reader3/setGroupPassword", post(books::set_group_password))
+        .route(
+            "/reader3/setGroupPassword",
+            post(books::set_group_password),
+        )
         .route(
             "/reader3/getBookmarks",
             get(books::get_bookmarks).post(books::get_bookmarks),
@@ -312,6 +307,30 @@ pub fn router(config: crate::AppConfig, storage: Storage) -> axum::Router {
         .route(
             "/reader3/getInvalidBookSources",
             get(sources::get_invalid_book_sources).post(sources::get_invalid_book_sources),
+        )
+        .route(
+            "/reader3/checkBookSourcesSSE",
+            get(sources::check_book_sources_sse).post(sources::check_book_sources_sse),
+        )
+        .route(
+            "/reader3/deleteInvalidBookSources",
+            post(sources::delete_invalid_book_sources),
+        )
+        .route(
+            "/reader3/autoImportPreview",
+            get(auto_import::auto_import_preview).post(auto_import::auto_import_preview),
+        )
+        .route(
+            "/reader3/autoImportScan",
+            get(auto_import::auto_import_scan).post(auto_import::auto_import_scan),
+        )
+        .route(
+            "/reader3/autoImportConfig",
+            post(auto_import::auto_import_save_config),
+        )
+        .route(
+            "/reader3/autoImportRun",
+            post(auto_import::auto_import_run),
         )
         .route(
             "/reader3/getAvailableBookSource",
