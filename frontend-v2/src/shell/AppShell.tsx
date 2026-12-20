@@ -550,6 +550,7 @@ function AccountPopover() {
 }
 
 export function AppShell() {
+  const showAdmin = useAuthStore((s) => Boolean(s.system?.secure && s.user?.isAdmin));
   const { pathname, search } = useLocation();
   const reduced = useReducedMotion();
   const [paletteOpen, setPaletteOpen] = React.useState(false);
@@ -711,7 +712,9 @@ export function AppShell() {
         className="safe-b fixed inset-x-0 bottom-0 z-30 border-t border-line bg-bg/92 shadow-[0_-6px_20px_-14px_rgba(0,0,0,0.2)] backdrop-blur-lg md:hidden"
       >
         <div className="flex h-14 items-stretch px-1.5">
-          {PRIMARY_NAV.map((item) => {
+          {PRIMARY_NAV.map((item) =>
+            item.key === "rss" && showAdmin ? ADMIN_NAV : item,
+          ).map((item) => {
             const active = item.match(pathname, search);
             const Icon = item.icon;
             return (
