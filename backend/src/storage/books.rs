@@ -413,9 +413,15 @@ impl Storage {
             return Ok(ProgressUpdateResult::NotFound);
         };
 
-        // 现代跨设备客户端：带有效 base_time(>0) 时做乐观并发检测，防止后台未退出的旧设备覆盖新进度
+        // 现代跨设备客户端：带 base_time 时做乐观并发检测，防止后台未退出或尚未同步基线的旧设备覆盖新进度。
+        // 仅当 base == 0 且库中仍为未读初始态（index=0, pos=0）时放行。
         if let Some(base) = base_time {
-            if !force && base > 0 && cur_time > base && (cur_index != index || cur_pos != pos) {
+            let stale_base = if base > 0 {
+                cur_time > base
+            } else {
+                cur_index > 0 || cur_pos > 0
+            };
+            if !force && stale_base && (cur_index != index || cur_pos != pos) {
                 return Ok(ProgressUpdateResult::Conflict {
                     dur_chapter_index: cur_index,
                     dur_chapter_pos: cur_pos,
@@ -1389,27 +1395,25 @@ impl Storage {
                 }
             }
             sqlx::query(
-                "INSERT OR REPLACE INTO book_groups (id, name, cover, show, order_num, password, user_namespace) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT OR REPLACE INTO book_groups (id, name, cover, show, order_num, user_namespace) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .bind(g.id)
             .bind(&g.name)
             .bind(&g.cover)
             .bind(g.show)
             .bind(g.order)
-            .bind(&g.password)
             .bind(ns)
             .execute(&self.pool)
             .await?;
         } else {
             let r = sqlx::query(
-                "INSERT INTO book_groups (name, cover, show, order_num, password, user_namespace) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO book_groups (name, cover, show, order_num, user_namespace) VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .bind(&g.name)
             .bind(&g.cover)
             .bind(g.show)
             .bind(g.order)
-            .bind(&g.password)
             .bind(ns)
             .execute(&self.pool)
             .await?;
@@ -1505,8 +1509,8 @@ impl Storage {
         &self,
         ns: &str,
     ) -> Result<Vec<crate::model::BookGroupWithCount>> {
-        let mut rows = sqlx::query_as::<_, (i64, String, Option<String>, bool, i64, i64, Option<String>)>(
-            "SELECT g.id, g.name, g.cover, g.show, g.order_num, 0, g.password FROM book_groups g WHERE g.user_namespace = ?1 ORDER BY g.order_num, g.id",
+        let mut rows = sqlx::query_as::<_, (i64, String, Option<String>, bool, i64, i64)>(
+            "SELECT g.id, g.name, g.cover, g.show, g.order_num, 0 FROM book_groups g WHERE g.user_namespace = ?1 ORDER BY g.order_num, g.id",
         )
         .bind(ns)
         .fetch_all(&self.pool)
@@ -1531,16 +1535,15 @@ impl Storage {
                 .execute(&self.pool)
                 .await;
             }
-            rows = sqlx::query_as::<_, (i64, String, Option<String>, bool, i64, i64, Option<String>)>(
-                "SELECT g.id, g.name, g.cover, g.show, g.order_num, 0, g.password FROM book_groups g WHERE g.user_namespace = ?1 ORDER BY g.order_num, g.id",
+            rows = sqlx::query_as::<_, (i64, String, Option<String>, bool, i64, i64)>(
+                "SELECT g.id, g.name, g.cover, g.show, g.order_num, 0 FROM book_groups g WHERE g.user_namespace = ?1 ORDER BY g.order_num, g.id",
             )
             .bind(ns)
             .fetch_all(&self.pool)
             .await?;
         }
         let mut out = Vec::with_capacity(rows.len());
-        for (id, name, cover, show, order, _, password) in rows {
-            let has_password = password.as_deref().map(|p| !p.trim().is_empty()).unwrap_or(false);
+        for (id, name, cover, show, order, _) in rows {
             let pattern = format!("%\"{id}\"%");
             let count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM books WHERE user_namespace = ?1 AND (group_name = ?2 OR group_ids LIKE ?3)",
@@ -1561,77 +1564,40 @@ impl Storage {
                 order,
                 order_num: order,
                 book_count: count,
-                has_password,
             });
         }
         Ok(out)
     }
 
-    /// 读取分组密码哈希（None = 未加锁）
-    pub async fn get_book_group_password(&self, ns: &str, id: i64) -> Result<Option<String>> {
-        let owned: Option<String> =
-            sqlx::query_scalar("SELECT user_namespace FROM book_groups WHERE id = ?1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
-        match owned {
-            Some(owner) if owner == ns => {
-                let p: Option<String> =
-                    sqlx::query_scalar("SELECT password FROM book_groups WHERE id = ?1 AND user_namespace = ?2")
-                        .bind(id)
-                        .bind(ns)
-                        .fetch_optional(&self.pool)
-                        .await?;
-                Ok(p.filter(|s| !s.trim().is_empty()))
-            }
-            _ => Ok(None),
-        }
+    pub async fn rename_book_group(&self, ns: &str, id: i64, name: &str) -> Result<u64> {
+        self.update_book_group_meta(ns, id, name, None).await
     }
 
-    /// 设置/清除分组密码哈希（None = 清除加锁）
-    pub async fn set_book_group_password(
+    pub async fn update_book_group_meta(
         &self,
         ns: &str,
         id: i64,
-        password: Option<&str>,
+        name: &str,
+        show: Option<bool>,
     ) -> Result<u64> {
-        let owned: Option<String> =
-            sqlx::query_scalar("SELECT user_namespace FROM book_groups WHERE id = ?1")
-                .bind(id)
-                .fetch_optional(&self.pool)
-                .await?;
-        if owned.as_deref() != Some(ns) {
-            anyhow::bail!("分组不存在或无权操作");
-        }
-        let r = sqlx::query("UPDATE book_groups SET password = ?3 WHERE user_namespace = ?1 AND id = ?2")
-            .bind(ns)
-            .bind(id)
-            .bind(password)
-            .execute(&self.pool)
-            .await?;
-        Ok(r.rows_affected())
-    }
-
-    /// 加锁分组 id 集合（password 非空），供“全部”视图过滤用
-    pub async fn locked_group_ids(&self, ns: &str) -> Result<Vec<i64>> {
-        let rows: Vec<i64> =
-            sqlx::query_scalar(
-                "SELECT id FROM book_groups WHERE user_namespace = ?1 AND password IS NOT NULL AND TRIM(password) <> ''",
+        let r = if let Some(show) = show {
+            sqlx::query(
+                "UPDATE book_groups SET name = ?3, show = ?4 WHERE user_namespace = ?1 AND id = ?2",
             )
             .bind(ns)
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows)
-    }
-
-    pub async fn rename_book_group(&self, ns: &str, id: i64, name: &str) -> Result<u64> {
-        let r =
+            .bind(id)
+            .bind(name)
+            .bind(show)
+            .execute(&self.pool)
+            .await?
+        } else {
             sqlx::query("UPDATE book_groups SET name = ?3 WHERE user_namespace = ?1 AND id = ?2")
                 .bind(ns)
                 .bind(id)
                 .bind(name)
                 .execute(&self.pool)
-                .await?;
+                .await?
+        };
         Ok(r.rows_affected())
     }
 
@@ -1826,6 +1792,52 @@ impl Storage {
         .bind(chrono::Utc::now().timestamp_millis())
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// 批量合并并写入换源候选（单 `BEGIN IMMEDIATE` 事务，避免搜索收口 200+ 次读写往返）
+    pub async fn merge_book_candidates_batch(
+        &self,
+        ns: &str,
+        entries: &[(String, Vec<crate::service::search::SearchBook>)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut tx = self.begin_immediate().await?;
+        for (key, fresh) in entries {
+            let existing: Option<(String,)> = sqlx::query_as(
+                "SELECT candidates_json FROM book_source_candidates \
+                 WHERE user_namespace = ?1 AND book_key = ?2",
+            )
+            .bind(ns)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let mut merged = fresh.clone();
+            if let Some((old_json,)) = existing {
+                let old: Vec<crate::service::search::SearchBook> =
+                    serde_json::from_str(&old_json).unwrap_or_default();
+                for o in old {
+                    if !merged.iter().any(|n| n.origin == o.origin) {
+                        merged.push(o);
+                    }
+                }
+            }
+            let json = serde_json::to_string(&merged)?;
+            sqlx::query(
+                "INSERT OR REPLACE INTO book_source_candidates \
+                 (user_namespace, book_key, candidates_json, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(ns)
+            .bind(key)
+            .bind(&json)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 }

@@ -46,7 +46,7 @@ pub async fn analyze_content(
     .await
     {
         Ok(v) => {
-            crate::service::health::clear_source_invalid(ns, &source.book_source_url).await;
+            crate::service::health::clear_source_invalid(ns, &source.book_source_url);
             Ok(v)
         }
         Err(e) => {
