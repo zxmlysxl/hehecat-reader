@@ -90,6 +90,7 @@ export interface Book {
   durChapterTitle?: string | null;
   durChapterIndex: number;
   durChapterPos: number;
+  durChapterOffset?: number;
   durChapterTime: number;
   wordCount?: string | null;
   canUpdate: boolean;

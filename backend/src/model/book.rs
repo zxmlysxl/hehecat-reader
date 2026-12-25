@@ -86,6 +86,10 @@ pub struct Book {
     #[serde(rename = "durChapterPos")]
     #[sqlx(rename = "dur_chapter_pos")]
     pub dur_chapter_pos: i64,
+    /// 章节内精确阅读位置（0~1 进度比例，用于跨设备/重排后精确恢复）
+    #[serde(rename = "durChapterOffset")]
+    #[sqlx(rename = "dur_chapter_offset")]
+    pub dur_chapter_offset: f64,
     #[serde(rename = "durChapterTime")]
     #[sqlx(rename = "dur_chapter_time")]
     pub dur_chapter_time: i64,

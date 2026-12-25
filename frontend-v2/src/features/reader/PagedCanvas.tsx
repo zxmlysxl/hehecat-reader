@@ -33,6 +33,8 @@ export interface ParsedChapter {
 
 export interface JumpSignal {
   paraIndex: number;
+  /** 章节内精确进度比例 0~1（原书页面对应位置，优先于 paraIndex 用于恢复） */
+  offset?: number;
   align?: "start" | "end";
   nonce: number;
 }
@@ -271,6 +273,9 @@ export function PagedCanvas({
   const [boundaryHint, setBoundaryHint] = React.useState<string | null>(null);
 
   const anchorParaRef = React.useRef(0);
+  // 当前页在整章中的进度比例 (page+1)/totalPages：重排/旋转屏幕时按比例保持位置，
+  // 不再只按段落起点定位（长段落会导致往回跳几页）
+  const anchorRatioRef = React.useRef(0);
   const lastJumpNonceRef = React.useRef(-1);
   const pageRef = React.useRef(page);
   const totalPagesRef = React.useRef(totalPages);
@@ -454,6 +459,12 @@ export function PagedCanvas({
       return Math.min(nextTotalPages - 1, Math.max(0, Math.floor((relX + 4) / metrics.stepPx)));
     };
 
+    const pageFromRatio = (ratio: number): number =>
+      Math.min(
+        nextTotalPages - 1,
+        Math.max(0, Math.round(ratio * nextTotalPages) - 1),
+      );
+
     const isNewJump = lastJumpNonceRef.current !== jumpSignal.nonce;
     let nextPage: number;
     if (isNewJump) {
@@ -463,11 +474,20 @@ export function PagedCanvas({
         anchorParaRef.current = Math.max(0, parsed.paragraphs.length - 1);
       } else {
         anchorParaRef.current = jumpSignal.paraIndex;
-        nextPage = findPageForPara(jumpSignal.paraIndex);
+        const off = jumpSignal.offset ?? 0;
+        // 有精确章节内进度时按比例恢复（换设备/字号不同也能落到同一阅读位置），
+        // 旧数据没有 offset 时退回按段落定位
+        nextPage =
+          off > 0 ? pageFromRatio(off) : findPageForPara(jumpSignal.paraIndex);
       }
+    } else if (anchorRatioRef.current > 0) {
+      // 重排（旋转/字号/字体变化/resize）时按当前页进度比例定位，避免跳回长段落开头
+      nextPage = pageFromRatio(anchorRatioRef.current);
     } else {
       nextPage = findPageForPara(anchorParaRef.current);
     }
+    anchorRatioRef.current =
+      nextTotalPages > 1 ? (nextPage + 1) / nextTotalPages : 1;
 
     // Sync DOM transform synchronously BEFORE lifting curl overlay so the new chapter never paints at the old page offset
     track.style.transform = `translate3d(${-(nextPage * metrics.stepPx)}px, 0, 0)`;
@@ -518,6 +538,7 @@ export function PagedCanvas({
     }
 
     const ratio = totalPages <= 1 ? 1 : (page + 1) / totalPages;
+    anchorRatioRef.current = ratio;
     onProgressChange({
       page,
       totalPages,

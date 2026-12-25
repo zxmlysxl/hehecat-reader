@@ -87,6 +87,7 @@ pub(crate) async fn init_schema(pool: &SqlitePool) -> Result<bool> {
             dur_chapter_title TEXT,
             dur_chapter_index INTEGER DEFAULT 0,
             dur_chapter_pos INTEGER DEFAULT 0,
+            dur_chapter_offset REAL DEFAULT 0,
             dur_chapter_time INTEGER DEFAULT 0,
             word_count TEXT,
             can_update INTEGER DEFAULT 1,
@@ -414,6 +415,13 @@ pub(crate) async fn init_schema(pool: &SqlitePool) -> Result<bool> {
     }
     // 存量库兼容：旧 book_groups 表无 password 列时，一次性补齐（分组密码功能）。
     // 列已存在时 ALTER 报错，静默忽略即可。
+    // 存量库兼容：books 表补精确阅读位置（章节内 0~1 进度比例），列已存在时忽略报错。
+    if let Err(e) = sqlx::query("ALTER TABLE books ADD COLUMN dur_chapter_offset REAL DEFAULT 0")
+        .execute(pool)
+        .await
+    {
+        tracing::debug!("books ADD COLUMN dur_chapter_offset（可能已存在）: {e}");
+    }
     if let Err(e) = sqlx::query("ALTER TABLE book_groups ADD COLUMN password TEXT").execute(pool).await {
         tracing::debug!("book_groups ADD COLUMN password（可能已存在）: {e}");
     }

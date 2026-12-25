@@ -150,6 +150,7 @@ export const userConfigApi = {
 export interface RemoteBookProgress {
   durChapterIndex: number;
   durChapterPos: number;
+  durChapterOffset?: number;
   durChapterTitle: string;
   durChapterTime: number;
 }
@@ -158,6 +159,7 @@ export interface SaveBookProgressResult {
   conflict: boolean;
   durChapterIndex?: number;
   durChapterPos?: number;
+  durChapterOffset?: number;
   durChapterTitle?: string;
   durChapterTime?: number;
   remote?: RemoteBookProgress;
@@ -179,6 +181,7 @@ export const booksApi = {
       bookUrl: string;
       durChapterIndex: number;
       durChapterPos?: number;
+      durChapterOffset?: number;
       durChapterTime?: number;
       durChapterTitle?: string;
       baseChapterTime?: number;
@@ -191,6 +194,7 @@ export const booksApi = {
       {
         ...body,
         durChapterPos: body.durChapterPos ?? 0,
+        durChapterOffset: body.durChapterOffset ?? 0,
         durChapterTime: body.durChapterTime ?? Date.now(),
       },
       { keepalive: options?.keepalive, silentAuth: options?.keepalive },

@@ -464,6 +464,22 @@ pub async fn save_book_progress(
     let index =
         int_param_of(&params, body_json.as_ref(), &["durChapterIndex", "index"]).unwrap_or(0);
     let pos = int_param_of(&params, body_json.as_ref(), &["durChapterPos", "pos"]).unwrap_or(0);
+    // 章节内精确位置（0~1 进度比例）：JSON number/字符串或 query 均支持
+    let offset = body_json
+        .as_ref()
+        .and_then(|b| b.get("durChapterOffset").or_else(|| b.get("offset")))
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .or_else(|| {
+            params
+                .get("durChapterOffset")
+                .or_else(|| params.get("offset"))
+                .and_then(|s| s.trim().parse::<f64>().ok())
+        })
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
     let client_time = int_param_of(&params, body_json.as_ref(), &["durChapterTime", "time"]);
     let base_time = int_param_of(
         &params,
@@ -492,6 +508,7 @@ pub async fn save_book_progress(
             title.as_deref(),
             index,
             pos,
+            offset,
             base_time,
             force,
             client_time,
@@ -502,18 +519,21 @@ pub async fn save_book_progress(
         Ok(crate::storage::ProgressUpdateResult::Updated {
             dur_chapter_index,
             dur_chapter_pos,
+            dur_chapter_offset,
             dur_chapter_title,
             dur_chapter_time,
         }) => Json(ReturnData::ok(serde_json::json!({
             "conflict": false,
             "durChapterIndex": dur_chapter_index,
             "durChapterPos": dur_chapter_pos,
+            "durChapterOffset": dur_chapter_offset,
             "durChapterTitle": dur_chapter_title,
             "durChapterTime": dur_chapter_time,
         }))),
         Ok(crate::storage::ProgressUpdateResult::Conflict {
             dur_chapter_index,
             dur_chapter_pos,
+            dur_chapter_offset,
             dur_chapter_title,
             dur_chapter_time,
         }) => Json(ReturnData::ok(serde_json::json!({
@@ -521,6 +541,7 @@ pub async fn save_book_progress(
             "remote": {
                 "durChapterIndex": dur_chapter_index,
                 "durChapterPos": dur_chapter_pos,
+                "durChapterOffset": dur_chapter_offset,
                 "durChapterTitle": dur_chapter_title,
                 "durChapterTime": dur_chapter_time,
             }

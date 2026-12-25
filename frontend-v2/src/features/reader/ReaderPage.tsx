@@ -367,11 +367,17 @@ export default function ReaderPage() {
   const [loadingContent, setLoadingContent] = React.useState(false);
   const [contentError, setContentError] = React.useState<string | null>(null);
   const [contentRefreshNonce, setContentRefreshNonce] = React.useState(0);
-  const [jumpSignal, setJumpSignal] = React.useState<JumpSignal>(() => ({
-    paraIndex: parsedUrlIndex === null ? (shelfBook?.durChapterPos ?? 0) : 0,
-    align: "start",
-    nonce: 0,
-  }));
+  const [jumpSignal, setJumpSignal] = React.useState<JumpSignal>(() => {
+    // URL 里的 ?index= 就是书架当前章节时，同样按书架记录的精确定位恢复
+    const sameChapter = parsedUrlIndex !== null && shelfBook?.durChapterIndex === parsedUrlIndex;
+    const useShelfPos = parsedUrlIndex === null || sameChapter;
+    return {
+      paraIndex: useShelfPos ? (shelfBook?.durChapterPos ?? 0) : 0,
+      offset: useShelfPos ? (shelfBook?.durChapterOffset ?? 0) : 0,
+      align: "start",
+      nonce: 0,
+    };
+  });
 
   // Progress & UI overlay states
   const [progressInfo, setProgressInfo] = React.useState<PageProgressInfo>({
@@ -395,7 +401,11 @@ export default function ReaderPage() {
   const stageContainerRef = React.useRef<HTMLDivElement>(null);
   const resolvedBookRef = React.useRef<string>("");
   const baseChapterTimeRef = React.useRef<number>(0);
-  const syncedPosRef = React.useRef<{ chapterIndex: number; paraIndex: number } | null>(null);
+  const syncedPosRef = React.useRef<{
+    chapterIndex: number;
+    paraIndex: number;
+    offset: number;
+  } | null>(null);
   const forceNextSaveRef = React.useRef<boolean>(false);
   const lastSyncCheckAtRef = React.useRef<number>(0);
   const saveTimerRef = React.useRef<number | null>(null);
@@ -404,6 +414,7 @@ export default function ReaderPage() {
     isInShelf,
     chapterIndex,
     paraIndex: 0,
+    offset: 0,
     chapterTitle: "",
   });
 
@@ -417,10 +428,15 @@ export default function ReaderPage() {
 
     resolvedBookRef.current = bookUrl;
     const initIdx = parsedUrlIndex ?? shelfBook?.durChapterIndex ?? 0;
-    const initPos = parsedUrlIndex === null ? (shelfBook?.durChapterPos ?? 0) : 0;
+    // ?index= 与书架记录的当前章节一致时（从书架点进来的常见情况），必须使用书架里
+    // 保存的章内位置，否则每次退出再进都会从本章开头重新读。
+    const sameChapter = parsedUrlIndex !== null && shelfBook?.durChapterIndex === parsedUrlIndex;
+    const useShelfPos = parsedUrlIndex === null || sameChapter;
+    const initPos = useShelfPos ? (shelfBook?.durChapterPos ?? 0) : 0;
+    const initOff = useShelfPos ? (shelfBook?.durChapterOffset ?? 0) : 0;
     const remoteTime = shelfBook?.durChapterTime ?? 0;
     baseChapterTimeRef.current = remoteTime;
-    syncedPosRef.current = { chapterIndex: initIdx, paraIndex: initPos };
+    syncedPosRef.current = { chapterIndex: initIdx, paraIndex: initPos, offset: initOff };
     forceNextSaveRef.current = false;
 
     // 默认直接采用服务器最新进度（?index= 参数过期时静默跟随），不再弹确认条。
@@ -432,9 +448,15 @@ export default function ReaderPage() {
     ) {
       const syncIdx = shelfBook.durChapterIndex;
       const syncPos = shelfBook.durChapterPos ?? 0;
-      syncedPosRef.current = { chapterIndex: syncIdx, paraIndex: syncPos };
+      const syncOff = shelfBook.durChapterOffset ?? 0;
+      syncedPosRef.current = { chapterIndex: syncIdx, paraIndex: syncPos, offset: syncOff };
       setChapterIndex(syncIdx);
-      setJumpSignal((prev) => ({ paraIndex: syncPos, align: "start", nonce: prev.nonce + 1 }));
+      setJumpSignal((prev) => ({
+        paraIndex: syncPos,
+        offset: syncOff,
+        align: "start",
+        nonce: prev.nonce + 1,
+      }));
       setTtsActive(false);
       setAutoScrollActive(false);
       notify.info(`已同步至其他设备的最新进度：第 ${syncIdx + 1} 章`);
@@ -442,7 +464,12 @@ export default function ReaderPage() {
     }
 
     setChapterIndex(initIdx);
-    setJumpSignal((prev) => ({ paraIndex: initPos, align: "start", nonce: prev.nonce + 1 }));
+    setJumpSignal((prev) => ({
+      paraIndex: initPos,
+      offset: initOff,
+      align: "start",
+      nonce: prev.nonce + 1,
+    }));
     setTtsActive(false);
     setAutoScrollActive(false);
   }, [bookUrl, parsedUrlIndex, shelfFetched, shelfBook]);
@@ -453,23 +480,32 @@ export default function ReaderPage() {
     const remoteTime = shelfBook.durChapterTime ?? 0;
     if (remoteTime <= 0 || remoteTime <= baseChapterTimeRef.current) return;
     const snap = latestProgressRef.current;
+    const remotePos = shelfBook.durChapterPos ?? 0;
+    const remoteOff = shelfBook.durChapterOffset ?? 0;
     const differs =
       shelfBook.durChapterIndex !== snap.chapterIndex ||
-      Math.abs((shelfBook.durChapterPos ?? 0) - snap.paraIndex) >= 2;
+      Math.abs(remotePos - snap.paraIndex) >= 2 ||
+      Math.abs(remoteOff - snap.offset) > 0.02;
     if (differs) {
       // 目录未加载完成时不跳转，避免目标章节被夹到第 1 章
       if (chaptersRef.current.length === 0) return;
-      // 只跟随更靠后的进度，避免进度倒退
-      if (shelfBook.durChapterIndex < snap.chapterIndex) {
+      // 只跟随确实更靠后的进度（更后的章节，或同章更后的位置），绝不被落后进度往回拽
+      const remoteAhead =
+        shelfBook.durChapterIndex > snap.chapterIndex ||
+        (shelfBook.durChapterIndex === snap.chapterIndex &&
+          (remotePos > snap.paraIndex ||
+            (remotePos === snap.paraIndex && remoteOff > snap.offset + 0.02)));
+      if (!remoteAhead) {
         baseChapterTimeRef.current = remoteTime;
         return;
       }
       // 自动跟随：静默应用最新进度，不打断阅读
       const syncIdx = shelfBook.durChapterIndex;
-      const syncPos = shelfBook.durChapterPos ?? 0;
+      const syncPos = remotePos;
+      const syncOff = remoteOff;
       baseChapterTimeRef.current = remoteTime;
-      syncedPosRef.current = { chapterIndex: syncIdx, paraIndex: syncPos };
-      jumpToPosition(syncIdx, syncPos, "start");
+      syncedPosRef.current = { chapterIndex: syncIdx, paraIndex: syncPos, offset: syncOff };
+      jumpToPosition(syncIdx, syncPos, "start", syncOff);
     } else {
       baseChapterTimeRef.current = remoteTime;
     }
@@ -727,6 +763,7 @@ export default function ReaderPage() {
     isInShelf,
     chapterIndex,
     paraIndex: progressInfo.paraIndex,
+    offset: progressInfo.chapterRatio,
     chapterTitle: displayChapterTitle,
   };
 
@@ -739,12 +776,14 @@ export default function ReaderPage() {
       const isDirty =
         !synced ||
         synced.chapterIndex !== snap.chapterIndex ||
-        synced.paraIndex !== snap.paraIndex;
+        synced.paraIndex !== snap.paraIndex ||
+        synced.offset !== snap.offset;
       // Never write back if the user has not actually moved on this device (prevents background Device A clobbering Device B)
       if (!isDirty && !force) return;
 
       const sentChapter = snap.chapterIndex;
       const sentPara = snap.paraIndex;
+      const sentOffset = snap.offset;
       const sentTitle = snap.chapterTitle;
 
       void booksApi
@@ -753,6 +792,7 @@ export default function ReaderPage() {
             bookUrl: snap.bookUrl,
             durChapterIndex: sentChapter,
             durChapterPos: sentPara,
+            durChapterOffset: sentOffset,
             durChapterTitle: sentTitle || undefined,
             baseChapterTime: baseChapterTimeRef.current,
             force: force || undefined,
@@ -761,23 +801,75 @@ export default function ReaderPage() {
         )
         .then((res) => {
           if (res?.conflict && res.remote) {
-            // 自动跟随远端进度，不再弹确认条
             const r = res.remote;
             baseChapterTimeRef.current = r.durChapterTime ?? Date.now();
-            // 远端进度更靠前时不倒退（避免用户被拽回上一章 / 第一章）
-            if (r.durChapterIndex >= sentChapter && chaptersRef.current.length > 0) {
+            const rPos = r.durChapterPos ?? 0;
+            const rOff = r.durChapterOffset ?? 0;
+            // 只有远端进度确实更靠前才跟随（更后章节 / 同章更后位置），
+            // 落后或相同的远端进度绝不把用户往回拽。
+            const remoteAhead =
+              r.durChapterIndex > sentChapter ||
+              (r.durChapterIndex === sentChapter &&
+                (rPos > sentPara || (rPos === sentPara && rOff > sentOffset + 0.02)));
+            if (remoteAhead && chaptersRef.current.length > 0) {
               syncedPosRef.current = {
                 chapterIndex: r.durChapterIndex,
-                paraIndex: r.durChapterPos ?? 0,
+                paraIndex: rPos,
+                offset: rOff,
               };
               forceNextSaveRef.current = false;
-              jumpToPosition(r.durChapterIndex, r.durChapterPos ?? 0, "start");
+              jumpToPosition(r.durChapterIndex, rPos, "start", rOff);
+              return;
             }
+            // 远端落后于本机：以本机当前阅读位置为准强制覆盖一次
+            void booksApi
+              .saveProgress(
+                {
+                  bookUrl: snap.bookUrl,
+                  durChapterIndex: sentChapter,
+                  durChapterPos: sentPara,
+                  durChapterOffset: sentOffset,
+                  durChapterTitle: sentTitle || undefined,
+                  baseChapterTime: r.durChapterTime ?? Date.now(),
+                  force: true,
+                },
+                { keepalive: opts?.keepalive },
+              )
+              .then((res2) => {
+                if (!res2 || res2.conflict) return;
+                const st = res2.durChapterTime ?? Date.now();
+                baseChapterTimeRef.current = st;
+                syncedPosRef.current = {
+                  chapterIndex: sentChapter,
+                  paraIndex: sentPara,
+                  offset: sentOffset,
+                };
+                forceNextSaveRef.current = false;
+                queryClient.setQueryData<Book[]>(["shelf"], (old) =>
+                  old?.map((b) =>
+                    b.bookUrl === snap.bookUrl
+                      ? {
+                          ...b,
+                          durChapterIndex: sentChapter,
+                          durChapterPos: sentPara,
+                          durChapterOffset: sentOffset,
+                          durChapterTime: st,
+                          durChapterTitle: sentTitle || b.durChapterTitle,
+                        }
+                      : b,
+                  ),
+                );
+              })
+              .catch(() => undefined);
             return;
           }
           const serverTime = res?.durChapterTime ?? Date.now();
           baseChapterTimeRef.current = serverTime;
-          syncedPosRef.current = { chapterIndex: sentChapter, paraIndex: sentPara };
+          syncedPosRef.current = {
+            chapterIndex: sentChapter,
+            paraIndex: sentPara,
+            offset: sentOffset,
+          };
           forceNextSaveRef.current = false;
           queryClient.setQueryData<Book[]>(["shelf"], (old) =>
             old?.map((b) =>
@@ -786,6 +878,7 @@ export default function ReaderPage() {
                     ...b,
                     durChapterIndex: sentChapter,
                     durChapterPos: sentPara,
+                    durChapterOffset: sentOffset,
                     durChapterTime: serverTime,
                     durChapterTitle: sentTitle || b.durChapterTitle,
                   }
@@ -805,7 +898,8 @@ export default function ReaderPage() {
     const isDirty =
       !synced ||
       synced.chapterIndex !== chapterIndex ||
-      synced.paraIndex !== progressInfo.paraIndex;
+      synced.paraIndex !== progressInfo.paraIndex ||
+      synced.offset !== progressInfo.chapterRatio;
     if (!isDirty) return;
 
     if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
@@ -819,11 +913,23 @@ export default function ReaderPage() {
         saveTimerRef.current = null;
       }
     };
-  }, [isInShelf, bookUrl, chapterIndex, progressInfo.paraIndex, flushProgressSave]);
+  }, [
+    isInShelf,
+    bookUrl,
+    chapterIndex,
+    progressInfo.paraIndex,
+    progressInfo.chapterRatio,
+    flushProgressSave,
+  ]);
 
   // Flush on unmount & detect cross-device progress when returning to foreground
   const jumpToPosition = React.useCallback(
-    (targetChapter: number, targetPara = 0, align: "start" | "end" = "start") => {
+    (
+      targetChapter: number,
+      targetPara = 0,
+      align: "start" | "end" = "start",
+      targetOffset = 0,
+    ) => {
       const listLen = chaptersRef.current.length;
       // 目录尚未加载时不能把目标章节夹到 0，否则会直接跳回第一章
       const maxIdx = listLen > 0 ? listLen - 1 : Number.MAX_SAFE_INTEGER;
@@ -831,6 +937,7 @@ export default function ReaderPage() {
       setChapterIndex(clamped);
       setJumpSignal((prev) => ({
         paraIndex: Math.max(0, targetPara),
+        offset: Math.max(0, targetOffset),
         align,
         nonce: prev.nonce + 1,
       }));
@@ -855,14 +962,22 @@ export default function ReaderPage() {
         if (!remote) return;
         const remoteTime = remote.durChapterTime ?? 0;
         const isNewerThanBase = remoteTime > baseChapterTimeRef.current;
+        const remotePos = remote.durChapterPos ?? 0;
+        const remoteOff = remote.durChapterOffset ?? 0;
         const differsInPosition =
           remote.durChapterIndex !== snap.chapterIndex ||
-          Math.abs((remote.durChapterPos ?? 0) - snap.paraIndex) >= 2;
+          Math.abs(remotePos - snap.paraIndex) >= 2 ||
+          Math.abs(remoteOff - snap.offset) > 0.02;
         if (isNewerThanBase && differsInPosition) {
           // 目录未加载完成时不跳转，避免目标章节被夹到第 1 章
           if (chaptersRef.current.length === 0) return;
-          // 只跟随更靠后的远端进度，绝不自动倒退（倒退等于把用户拽回开头）
-          if (remote.durChapterIndex < snap.chapterIndex) {
+          // 只跟随确实更靠后的远端进度（更后章节 / 同章更后位置），绝不自动倒退
+          const remoteAhead =
+            remote.durChapterIndex > snap.chapterIndex ||
+            (remote.durChapterIndex === snap.chapterIndex &&
+              (remotePos > snap.paraIndex ||
+                (remotePos === snap.paraIndex && remoteOff > snap.offset + 0.02)));
+          if (!remoteAhead) {
             baseChapterTimeRef.current = remoteTime;
             return;
           }
@@ -870,10 +985,11 @@ export default function ReaderPage() {
           baseChapterTimeRef.current = remoteTime;
           syncedPosRef.current = {
             chapterIndex: remote.durChapterIndex,
-            paraIndex: remote.durChapterPos ?? 0,
+            paraIndex: remotePos,
+            offset: remoteOff,
           };
           forceNextSaveRef.current = false;
-          jumpToPosition(remote.durChapterIndex, remote.durChapterPos ?? 0, "start");
+          jumpToPosition(remote.durChapterIndex, remotePos, "start", remoteOff);
         } else if (isNewerThanBase) {
           baseChapterTimeRef.current = remoteTime;
         }
@@ -981,6 +1097,7 @@ export default function ReaderPage() {
         isInShelf: true,
         durChapterIndex: chapterIndex,
         durChapterPos: progressInfo.paraIndex,
+        durChapterOffset: progressInfo.chapterRatio,
         durChapterTitle: displayChapterTitle || undefined,
         durChapterTime: Date.now(),
       });

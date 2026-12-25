@@ -17,7 +17,7 @@ macro_rules! book_select_cols {
          cover_url, custom_cover_url, intro, custom_intro, charset, type, group_name, \
          group_ids, latest_chapter_title, latest_chapter_time, last_check_time, \
          last_check_count, total_chapter_num, dur_chapter_title, dur_chapter_index, \
-         dur_chapter_pos, dur_chapter_time, word_count, can_update, order_num, \
+         dur_chapter_pos, dur_chapter_offset, dur_chapter_time, word_count, can_update, order_num, \
          origin_order, use_replace_rule, variable, read_config, is_in_shelf, \
          display_cover, display_intro, local_epub, split_long_chapter, \
          last_check_error, info_html, toc_html, language, publisher, published_at, \
@@ -167,7 +167,7 @@ impl Storage {
              custom_cover_url, intro, custom_intro, charset, type, group_name, group_ids,
              latest_chapter_title, latest_chapter_time, last_check_time, last_check_count,
              total_chapter_num, dur_chapter_title, dur_chapter_index, dur_chapter_pos,
-             dur_chapter_time, word_count, can_update, order_num, origin_order,
+             dur_chapter_offset, dur_chapter_time, word_count, can_update, order_num, origin_order,
              use_replace_rule, variable, read_config, is_in_shelf, display_cover,
              display_intro, local_epub, split_long_chapter, last_check_error, info_html,
              toc_html, language, publisher, published_at, user_namespace, created_at,
@@ -175,7 +175,7 @@ impl Storage {
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27,
                     ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40,
-                    ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49)"#,
+                    ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50)"#,
         )
         .bind(&b.book_url)
         .bind(&b.name)
@@ -201,6 +201,7 @@ impl Storage {
         .bind(&b.dur_chapter_title)
         .bind(b.dur_chapter_index)
         .bind(b.dur_chapter_pos)
+        .bind(b.dur_chapter_offset)
         .bind(b.dur_chapter_time)
         .bind(&b.word_count)
         .bind(b.can_update)
@@ -366,12 +367,14 @@ pub enum ProgressUpdateResult {
     Updated {
         dur_chapter_index: i64,
         dur_chapter_pos: i64,
+        dur_chapter_offset: f64,
         dur_chapter_title: String,
         dur_chapter_time: i64,
     },
     Conflict {
         dur_chapter_index: i64,
         dur_chapter_pos: i64,
+        dur_chapter_offset: f64,
         dur_chapter_title: String,
         dur_chapter_time: i64,
     },
@@ -393,14 +396,16 @@ impl Storage {
         title: Option<&str>,
         index: i64,
         pos: i64,
+        offset: f64,
         base_time: Option<i64>,
         force: bool,
         client_time: Option<i64>,
         server_now: i64,
     ) -> Result<ProgressUpdateResult> {
         let mut tx = self.begin_immediate().await?;
-        let row: Option<(i64, i64, String, i64)> = sqlx::query_as(
+        let row: Option<(i64, i64, f64, String, i64)> = sqlx::query_as(
             "SELECT COALESCE(dur_chapter_index, 0), COALESCE(dur_chapter_pos, 0), \
+             COALESCE(dur_chapter_offset, 0.0), \
              COALESCE(dur_chapter_title, ''), COALESCE(dur_chapter_time, 0) \
              FROM books WHERE user_namespace = ?1 AND book_url = ?2",
         )
@@ -409,16 +414,21 @@ impl Storage {
         .fetch_optional(&mut *tx)
         .await?;
 
-        let Some((cur_index, cur_pos, cur_title, cur_time)) = row else {
+        let Some((cur_index, cur_pos, cur_offset, cur_title, cur_time)) = row else {
             return Ok(ProgressUpdateResult::NotFound);
         };
 
+        let pos_differs = cur_index != index
+            || cur_pos != pos
+            || (cur_offset - offset).abs() > 0.015;
+
         // 现代跨设备客户端：带有效 base_time(>0) 时做乐观并发检测，防止后台未退出的旧设备覆盖新进度
         if let Some(base) = base_time {
-            if !force && base > 0 && cur_time > base && (cur_index != index || cur_pos != pos) {
+            if !force && base > 0 && cur_time > base && pos_differs {
                 return Ok(ProgressUpdateResult::Conflict {
                     dur_chapter_index: cur_index,
                     dur_chapter_pos: cur_pos,
+                    dur_chapter_offset: cur_offset,
                     dur_chapter_title: cur_title,
                     dur_chapter_time: cur_time,
                 });
@@ -430,6 +440,7 @@ impl Storage {
                     return Ok(ProgressUpdateResult::Updated {
                         dur_chapter_index: cur_index,
                         dur_chapter_pos: cur_pos,
+                        dur_chapter_offset: cur_offset,
                         dur_chapter_title: cur_title,
                         dur_chapter_time: cur_time,
                     });
@@ -447,7 +458,8 @@ impl Storage {
 
         sqlx::query(
             "UPDATE books SET dur_chapter_title = COALESCE(?3, dur_chapter_title), \
-             dur_chapter_index = ?4, dur_chapter_pos = ?5, dur_chapter_time = ?6 \
+             dur_chapter_index = ?4, dur_chapter_pos = ?5, dur_chapter_offset = ?6, \
+             dur_chapter_time = ?7 \
              WHERE user_namespace = ?1 AND book_url = ?2",
         )
         .bind(ns)
@@ -455,6 +467,7 @@ impl Storage {
         .bind(title)
         .bind(index)
         .bind(pos)
+        .bind(offset)
         .bind(next_time)
         .execute(&mut *tx)
         .await?;
@@ -463,6 +476,7 @@ impl Storage {
         Ok(ProgressUpdateResult::Updated {
             dur_chapter_index: index,
             dur_chapter_pos: pos,
+            dur_chapter_offset: offset,
             dur_chapter_title: next_title,
             dur_chapter_time: next_time,
         })
@@ -478,19 +492,22 @@ impl Storage {
         title: Option<&str>,
         index: i64,
         pos: i64,
+        offset: f64,
         time: i64,
     ) -> Result<u64> {
         let r = sqlx::query(
             "UPDATE books SET dur_chapter_title = COALESCE(?3, dur_chapter_title), \
-             dur_chapter_index = ?4, dur_chapter_pos = ?5, dur_chapter_time = ?6 \
+             dur_chapter_index = ?4, dur_chapter_pos = ?5, dur_chapter_offset = ?6, \
+             dur_chapter_time = ?7 \
              WHERE user_namespace = ?1 AND book_url = ?2 \
-             AND COALESCE(dur_chapter_time, 0) <= ?6",
+             AND COALESCE(dur_chapter_time, 0) <= ?7",
         )
         .bind(ns)
         .bind(book_url)
         .bind(title)
         .bind(index)
         .bind(pos)
+        .bind(offset)
         .bind(time)
         .execute(&self.pool)
         .await?;
@@ -1877,6 +1894,7 @@ const BOOK_PATCH_COLUMNS: &[(&str, &str)] = &[
     ("durChapterTitle", "dur_chapter_title"),
     ("durChapterIndex", "dur_chapter_index"),
     ("durChapterPos", "dur_chapter_pos"),
+    ("durChapterOffset", "dur_chapter_offset"),
     ("durChapterTime", "dur_chapter_time"),
     ("wordCount", "word_count"),
     ("canUpdate", "can_update"),

@@ -1088,6 +1088,11 @@ async fn save_reading_progress_if_shelf(
             }
         }
     }
+    // 仅在章节发生变化时更新进度：同一章内重复拉取正文（刷新/预取）不应刷新
+    // dur_chapter_time，否则会与前端精确进度保存产生冲突并把用户往回拽。
+    if index == book.dur_chapter_index {
+        return;
+    }
     let _ = state
         .storage
         .update_book_progress(
@@ -1095,7 +1100,8 @@ async fn save_reading_progress_if_shelf(
             book_url,
             title.as_deref(),
             index,
-            book.dur_chapter_pos,
+            0,
+            0.0,
             now_millis(),
         )
         .await;
