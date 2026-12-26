@@ -28,9 +28,24 @@ fn main() -> Result<()> {
 
     let config = reader_dev::AppConfig::from_env();
 
+    // Tokio 工作线程数：默认 = CPU 核数（2 核机器只有 2 个），书源 JS 桥接
+    // （java.ajax → block_on_task）是同步阻塞调用，只占 2 个 worker 会把整个运行时
+    // 卡死（全源重搜/搜索极慢的根因之一）。默认按 CPU×4（最少 8），
+    // 可用 READER_WORKER_THREADS 覆盖。
+    let worker_threads = std::env::var("READER_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| (n.get() * 4).max(8))
+                .unwrap_or(8)
+        });
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .worker_threads(worker_threads)
         .build()?;
+    tracing::info!("tokio worker_threads={worker_threads}");
 
     // GAP 148：数据库迁移/升级前自动备份（storage 初始化之前）
     rt.block_on(async {

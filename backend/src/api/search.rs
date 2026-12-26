@@ -363,13 +363,17 @@ pub async fn search_book_source_sse(
                 .unwrap_or(64)
                 .clamp(1, 256);
             let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(sw_concurrency));
-            let mut tasks = futures::stream::FuturesUnordered::new();
+            // 关键：每个源独立 spawn（JoinSet），不能全部塞进同一个 FuturesUnordered 里由
+            // 聚合任务轮询——书源 JS 桥接（java.ajax / block_on_task）是同步阻塞调用，
+            // 一个源卡住会把整个聚合任务的 poll 阻塞，其他 95 个源全部停摆
+            // （实测 2 核默认 worker 下 30 秒只能跑完 1 个源）。
+            let mut tasks = tokio::task::JoinSet::new();
             for (i, source) in sources.into_iter().enumerate() {
                 let sem = semaphore.clone();
                 let key = key.clone();
                 let ns = ns.clone();
                 let storage = storage.clone();
-                tasks.push(Box::pin(async move {
+                tasks.spawn(async move {
                     let _permit = sem.acquire().await;
                     let t0 = Instant::now();
                     // 换源是"能搜到就收录"的场景，单源超时 8s 足够；
@@ -419,7 +423,7 @@ pub async fn search_book_source_sse(
                             .await;
                     }));
                     (i as i64, books)
-                }));
+                });
             }
 
             let mut last = -1i64;
@@ -438,10 +442,15 @@ pub async fn search_book_source_sse(
                         tracing::info!("换源 SSE 客户端提前断开，继续收尾持久化 ns={ns} key={key}");
                         break;
                     }
-                    item = tasks.next() => item,
+                    item = tasks.join_next() => item,
                 };
-                let Some((i, books)) = next else {
-                    break;
+                let (i, books) = match next {
+                    Some(Ok(v)) => v,
+                    Some(Err(e)) => {
+                        tracing::warn!("换源单源任务异常 ns={ns}: {e}");
+                        continue;
+                    }
+                    None => break,
                 };
                 last = i;
                 let matched: Vec<_> = books
@@ -711,7 +720,8 @@ pub async fn search_book_multi_sse(
         scoped_storage,
         async move {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrent_count));
-            let mut tasks = futures::stream::FuturesUnordered::new();
+            // 同 searchBookSourceSSE：每个源独立 spawn（JoinSet）避免 JS 同步阻塞拖死聚合任务
+            let mut tasks = tokio::task::JoinSet::new();
             let conn_t0 = Instant::now();
             for (offset, &idx) in dispatch.iter().enumerate() {
                 let source = sources[idx].clone();
@@ -727,7 +737,7 @@ pub async fn search_book_multi_sse(
                     conn_t0.elapsed().as_millis()
                 );
                 let ramp_ms = sse_ramp_delay_ms(offset);
-                tasks.push(Box::pin(async move {
+                tasks.spawn(async move {
                     if ramp_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(ramp_ms)).await;
                     }
@@ -801,7 +811,7 @@ pub async fn search_book_multi_sse(
                     }
                     let payload = json!({ "lastIndex": idx as i64, "data": unique });
                     (idx as i64, payload, unique, ok)
-                }));
+                });
             }
 
             let window_budget = Duration::from_secs(sse_window_budget_secs());
@@ -825,8 +835,12 @@ pub async fn search_book_multi_sse(
                 let (i, payload, found, ok) = if full_scan {
                     tokio::select! {
                         biased;
-                        next = tasks.next() => match next {
-                            Some(v) => v,
+                        next = tasks.join_next() => match next {
+                            Some(Ok(v)) => v,
+                            Some(Err(e)) => {
+                                tracing::warn!("多源搜索任务异常: {e}");
+                                continue;
+                            }
                             None => break,
                         },
                         _ = tx.closed() => {
@@ -840,8 +854,12 @@ pub async fn search_book_multi_sse(
                 } else {
                     tokio::select! {
                         biased;
-                        next = tasks.next() => match next {
-                            Some(v) => v,
+                        next = tasks.join_next() => match next {
+                            Some(Ok(v)) => v,
+                            Some(Err(e)) => {
+                                tracing::warn!("多源搜索任务异常: {e}");
+                                continue;
+                            }
                             None => break,
                         },
                         _ = tx.closed() => {
@@ -869,8 +887,8 @@ pub async fn search_book_multi_sse(
                 }
             }
 
-            while let Some(Some((i, payload, found, ok))) =
-                futures::FutureExt::now_or_never(tasks.next())
+            while let Some(Some(Ok((i, payload, found, ok)))) =
+                futures::FutureExt::now_or_never(tasks.join_next())
             {
                 let i = i as usize;
                 done.insert(i);
