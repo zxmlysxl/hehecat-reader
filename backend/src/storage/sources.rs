@@ -167,7 +167,7 @@ impl Storage {
         }
         let gen = BOOK_SOURCES_GEN.load(Ordering::Acquire);
         let mut rows = sqlx::query_as::<_, crate::model::BookSource>(
-            "SELECT * FROM book_sources WHERE user_namespace = ?1",
+            "SELECT book_source_url, book_source_name, book_source_group, book_source_type, book_url_pattern, custom_order, enabled, enabled_explore, enabled_cookie_jar, concurrent_rate, js_lib, header, proxy_url, login_url, login_ui, login_check_js, login_js, book_source_comment, variable_comment, last_update_time, respond_time, weight, use_count, use_ts, explore_url, search_url, rule_explore, rule_search, rule_book_info, rule_toc, rule_content, rule_related, search_rule, explore_rule, book_info_rule, toc_rule, content_rule, key, tag, logger, variable, user_namespace, hidden, raw_json FROM book_sources WHERE user_namespace = ?1",
         )
         .bind(ns)
         .fetch_all(&self.pool)
@@ -188,7 +188,7 @@ impl Storage {
             rows.into_iter().filter(|s| !s.hidden).collect()
         } else {
             let mut default_rows = sqlx::query_as::<_, crate::model::BookSource>(
-                "SELECT * FROM book_sources WHERE user_namespace = 'default'",
+                "SELECT book_source_url, book_source_name, book_source_group, book_source_type, book_url_pattern, custom_order, enabled, enabled_explore, enabled_cookie_jar, concurrent_rate, js_lib, header, proxy_url, login_url, login_ui, login_check_js, login_js, book_source_comment, variable_comment, last_update_time, respond_time, weight, use_count, use_ts, explore_url, search_url, rule_explore, rule_search, rule_book_info, rule_toc, rule_content, rule_related, search_rule, explore_rule, book_info_rule, toc_rule, content_rule, key, tag, logger, variable, user_namespace, hidden, raw_json FROM book_sources WHERE user_namespace = 'default'",
             )
             .fetch_all(&self.pool)
             .await?;

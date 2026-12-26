@@ -847,7 +847,12 @@ pub async fn get_available_book_source(
             .into_response();
     }
 
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+    let switch_concurrency: usize = std::env::var("READER_SWITCH_SEARCH_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(16);
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(switch_concurrency));
     let name = book.name.trim().to_string();
     let ns = namespace.clone();
     let storage = state.storage.clone();
@@ -862,7 +867,12 @@ pub async fn get_available_book_source(
             scoped_storage,
             async move {
                 let _permit = sem.acquire().await;
-                crate::service::search::search_one_source(&storage, &ns, &source, &key, 1, 15)
+                let per_source_timeout: u64 = std::env::var("READER_SWITCH_SEARCH_TIMEOUT")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|v| *v > 0)
+                    .unwrap_or(15);
+                crate::service::search::search_one_source(&storage, &ns, &source, &key, 1, per_source_timeout)
                     .await
                     .unwrap_or_default()
             },
